@@ -767,22 +767,19 @@ async function showWeeklyLeaderboard(userId: number, chatId: number) {
   const medals = ["🥇", "🥈", "🥉"];
   const lines = leaders.map((entry: any, index: number) =>
     (medals[index] ?? (String(index + 1) + ".")) + " " +
-    (isBotAdmin(Number(entry.telegram_id)) ? "☑️ " : "") +
+    (isBotAdmin(Number(entry.telegram_id)) ? "🔵✓ " : "") +
     String(entry.name ?? "Пользователь") +
     (entry.username ? " (@" + entry.username + ")" : "") +
     " — " + Number(entry.found_count ?? 0) + " найдено" +
     (Number(entry.telegram_id) === userId ? "  ← ты" : "")
   );
-  const adminButtons = leaders
-    .filter((entry: any) => isBotAdmin(Number(entry.telegram_id)))
-    .map((entry: any) => [{ text: "☑️ " + String(entry.name ?? "Администратор"), callback_data: "leaderboard:admin:" + String(entry.telegram_id) }]);
   const myPlace = leaders.findIndex((entry: any) => Number(entry.telegram_id) === userId);
   const text = "🏆 РЕЙТИНГ НЕДЕЛИ\n━━━━━━━━━━━━━━\n\n" +
     (lines.length ? lines.join("\n") : "На этой неделе пока нет подтверждённых находок.") +
     "\n\n🎁 Награда лидеру: 3 дня Premium. Если первое место делят несколько участников — награду получают все." +
     "\n🕛 Новый сезон начинается каждый понедельник в 00:00 по Хельсинки." +
     (myPlace < 0 ? "\n\nТебя пока нет в топ-10. Продолжай искать!" : "");
-  await show(chatId, text, { inline_keyboard: [...adminButtons, [{ text: "🔄 Обновить рейтинг", callback_data: "menu:leaderboard" }], ...backMain] });
+  await show(chatId, text, { inline_keyboard: [[{ text: "🔄 Обновить рейтинг", callback_data: "menu:leaderboard" }], ...backMain] });
 }
 
 async function editScreen(chatId: number, messageId: number, text: string, reply_markup: unknown) {

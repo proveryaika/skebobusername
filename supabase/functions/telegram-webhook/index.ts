@@ -2456,7 +2456,7 @@ async function handleCallback(callback: any) {
 async function runSearch(userId: number, chatId: number, mode: string, options: { digits?: boolean; query?: string } = {}) {
   await clearSession(userId);
   try {
-    const inserted = await db("username_search_jobs?select=id", "POST", {
+    await db("username_search_jobs", "POST", {
       telegram_id: userId,
       chat_id: chatId,
       mode,
@@ -2464,6 +2464,7 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
       status: "queued",
       next_attempt_at: new Date().toISOString(),
     });
+    const inserted = await db("username_search_jobs?select=id&telegram_id=eq." + userId + "&order=created_at.desc,id.desc&limit=1");
     const job = Array.isArray(inserted) ? inserted[0] : null;
     const queued = await db("username_search_jobs?select=id&status=eq.queued&order=created_at.asc,id.asc");
     const position = Array.isArray(queued) && job

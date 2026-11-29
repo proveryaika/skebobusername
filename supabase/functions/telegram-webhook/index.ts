@@ -839,15 +839,20 @@ async function getPremiumPrice(tier: "classic" | "vip") {
 function priceLabel(price: number) { return "$" + price.toFixed(2); }
 
 async function showPremium(userId: number, chatId: number, messageId: number) {
-  const rows = await db("profiles?select=premium_until,premium_type&telegram_id=eq." + userId + "&limit=1");
+  const [rows, classicPrice, vipPrice] = await Promise.all([
+    db("profiles?select=premium_until,premium_type&telegram_id=eq." + userId + "&limit=1"),
+    getPremiumPrice("classic"), getPremiumPrice("vip"),
+  ]);
   const until = rows?.[0]?.premium_until;
   const tier = rows?.[0]?.premium_type ?? "classic";
   const active = until && new Date(until).getTime() > Date.now();
   const status = active ? "✅ " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + " до " + new Date(until).toLocaleDateString("ru-RU") : "❌ Не активен";
+  const classicText = classicPrice.discounted ? "🏷 СКИДКА · " + classicPrice.stars + " ⭐ / " + priceLabel(classicPrice.usd) + " за день" : "⭐ 25 звёзд / 💵 $0.35 за день";
+  const vipText = vipPrice.discounted ? "🏷 СКИДКА · " + vipPrice.stars + " ⭐ / " + priceLabel(vipPrice.usd) + " за день" : "⭐ 43 звезды / 💵 $0.60 за день";
   const text = "⭐ Премиум\n━━━━━━━━━━━━━━\n\n" +
     "💡 Статус · " + status + "\n\n" +
-    "🟦 Premium Classic — 100 запросов в сутки\n⭐ 25 звёзд / 💵 $0.35 за день\n\n" +
-    "💎 Premium VIP — безлимитные запросы\n⭐ 43 звезды / 💵 $0.60 за день (×1,7)\n\n👇 Выбери тариф";
+    "🟦 Premium Classic — 100 запросов в сутки\n" + classicText + "\n\n" +
+    "💎 Premium VIP — безлимитные запросы\n" + vipText + "\n\n👇 Выбери тариф";
   await editScreen(chatId, messageId, text, { inline_keyboard: [
     [{ text: "🟦 Premium Classic", callback_data: "premium:tier:classic" }, { text: "💎 Premium VIP", callback_data: "premium:tier:vip" }],
     [{ text: "🎁 Подарить другу", callback_data: "premium:gift" }],

@@ -338,8 +338,8 @@ async function processWeeklyAwardNotifications() {
     const targetId = Number(row.telegram_id);
     if (!Number.isSafeInteger(targetId) || targetId <= 0) continue;
     const message = row.premium_awarded === true
-      ? "🏆 ПОЗДРАВЛЯЕМ!\\n━━━━━━━━━━━━━━\\n\\nТы занял 1-е место в рейтинге недели!\\n\\n👑 Тебе начислен Premium Classic на 1 день. Если Classic уже был активен, его срок продлён. Спасибо за активность!"
-      : "💎 РЕЗУЛЬТАТ РЕЙТИНГА\\n━━━━━━━━━━━━━━\\n\\nТы показал лучший результат недели, но у тебя активен Premium VIP. VIP не получает дополнительную награду Premium Classic.\\n\\n🎁 Награда передана следующему участнику без активного VIP. Спасибо за участие!";
+      ? "🏆 ПОЗДРАВЛЯЕМ!\n━━━━━━━━━━━━━━\n\nТы занял 1-е место в рейтинге недели!\n\n👑 Тебе начислен Premium Classic на 1 день. Если Classic уже был активен, его срок продлён. Спасибо за активность!"
+      : "💎 РЕЗУЛЬТАТ РЕЙТИНГА\n━━━━━━━━━━━━━━\n\nТы показал лучший результат недели, но у тебя активен Premium VIP. VIP не получает дополнительную награду Premium Classic.\n\n🎁 Награда передана следующему участнику без активного VIP. Спасибо за участие!";
     try {
       await show(targetId, message, mainKeyboardFor(targetId));
       await db(
@@ -809,11 +809,11 @@ async function showWeeklyLeaderboard(userId: number, chatId: number) {
     (Number(entry.telegram_id) === userId ? "  ← ты" : "")
   );
   const myPlace = leaders.findIndex((entry: any) => Number(entry.telegram_id) === userId);
-  const text = "🏆 РЕЙТИНГ НЕДЕЛИ\\n━━━━━━━━━━━━━━\\n\\n" +
-    (lines.length ? lines.join("\\n") : "На этой неделе пока нет подтверждённых находок.") +
-    "\\n\\n🎁 За 1-е место — 1 день Premium Classic. Если лидер уже использует VIP, награда переходит следующему участнику без активного VIP." +
-    "\\n🕛 Новый сезон начинается каждый понедельник в 00:00 по Хельсинки." +
-    (myPlace < 0 ? "\\n\\nТебя пока нет в топ-10. Продолжай искать!" : "");
+  const text = "🏆 РЕЙТИНГ НЕДЕЛИ\n━━━━━━━━━━━━━━\n\n" +
+    (lines.length ? lines.join("\n") : "На этой неделе пока нет подтверждённых находок.") +
+    "\n\n🎁 За 1-е место — 1 день Premium Classic. Если лидер уже использует VIP, награда переходит следующему участнику без активного VIP." +
+    "\n🕛 Новый сезон начинается каждый понедельник в 00:00 по Хельсинки." +
+    (myPlace < 0 ? "\n\nТебя пока нет в топ-10. Продолжай искать!" : "");
   await show(chatId, text, { inline_keyboard: [[{ text: "🔄 Обновить рейтинг", callback_data: "menu:leaderboard" }], ...backMain] });
 }
 async function editScreen(chatId: number, messageId: number, text: string, reply_markup: unknown) {

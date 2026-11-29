@@ -856,7 +856,7 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
   }
   await clearSession(userId);
 
-  const remaining = quota.premium_type === "vip"
+  let remaining = quota.premium_type === "vip"
     ? "👑 Premium VIP · без дневного лимита"
     : quota.premium_type === "classic"
       ? "👑 Premium Classic · осталось " + quota.remaining + " из 100 запросов сегодня"
@@ -882,6 +882,12 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
       } else if (quota.remaining !== null && quota.remaining !== undefined) {
         quota = { ...quota, remaining: Number(quota.remaining) + 1 };
       }
+      remaining = quota.premium_type === "vip"
+        ? "👑 Premium VIP · без дневного лимита"
+        : quota.premium_type === "classic"
+          ? "👑 Premium Classic · осталось " + quota.remaining + " из 100 запросов сегодня"
+          : "🎟 Осталось сегодня · " + quota.remaining + " из 5" +
+            (quota.bonus_remaining > 0 ? "\\n🎁 Бонусных запросов · " + quota.bonus_remaining : "");
     }
     const refundNote = refunded
       ? "\n\n↩️ Запрос возвращён — дневной лимит не потрачен."

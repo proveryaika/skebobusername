@@ -864,17 +864,61 @@ function againSearchCallback(mode: string, digits: boolean): string {
   return "search:again:" + mode + ":" + (digits ? "1" : "0");
 }
 
-async function executeQueuedSearch(userId: number, chatId: number, mode: string, options: { digits?: boolean; query?: string } = {}, jobId?: number, savedQuota?: any) {
-  let candidates: string[];
+async function generateSearchCandidates(userId: number, mode: string, options: { digits?: boolean; query?: string } = {}): Promise<string[]> {
   const searchMode = await getSearchMode(userId);
-  if (mode === "length_5") candidates = searchMode === "readable" && !options.digits
+  if (mode === "length_5") return searchMode === "readable" && !options.digits
     ? unique(Array.from({ length: 240 }, () => generateReadable(5))) : generateByLength(5, options.digits ?? false, 240);
-  else if (mode === "length_6") candidates = searchMode === "readable" && !options.digits
+  if (mode === "length_6") return searchMode === "readable" && !options.digits
     ? unique(Array.from({ length: 240 }, () => generateReadable(6))) : generateByLength(6, options.digits ?? false, 240);
-  else if (mode === "word") candidates = generateFromWord(options.query ?? "", 240);
-  else if (mode === "mask") candidates = generateFromMask(options.query ?? "", 240);
-  else candidates = searchMode === "readable"
+  if (mode === "word") return generateFromWord(options.query ?? "", 240);
+  if (mode === "mask") return generateFromMask(options.query ?? "", 240);
+  return searchMode === "readable"
     ? unique(Array.from({ length: 60 }, () => generateReadable(6))) : generateTrap(240);
+}
+
+async function sendPublicUsernameFallback(job: any): Promise<string> {
+  const candidates = (await generateSearchCandidates(
+    Number(job.telegram_id),
+    String(job.mode),
+    job.options && typeof job.options === "object" ? job.options : {},
+  )).slice(0, 15);
+  if (!candidates.length) return "🧪 Дополнительный публичный источник не получил вариантов для проверки.";
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20000);
+  try {
+    const response = await fetch("https://tg-username-api.vercel.app/api/v1/check/bulk", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ usernames: candidates }),
+      signal: controller.signal,
+    });
+    if (!response.ok) throw new Error("public username API HTTP " + response.status);
+    const data = await response.json();
+    if (data?.success !== true || !Array.isArray(data?.results)) {
+      throw new Error("public username API returned an unexpected response");
+    }
+    const candidateSet = new Set(candidates);
+    const potential = data.results
+      .filter((item: any) => item?.success === true &&
+        candidateSet.has(String(item.username ?? "").toLowerCase()) &&
+        item?.result?.status === "available")
+      .map((item: any) => String(item.username).toLowerCase())
+      .filter((username: string, index: number, list: string[]) => list.indexOf(username) === index)
+      .slice(0, 3);
+    if (!potential.length) {
+      return "🧪 ДОПОЛНИТЕЛЬНАЯ ПРОВЕРКА
+━━━━━━━━━━━━━━\n\nПубличный источник Telegram + Fragment не подтвердил свободных вариантов среди первых 15 кандидатов. Это не означает, что свободных имён нет.\n\nОфициальный поиск через Telegram сохранён в очереди и продолжится после окончания ограничения.";
+    }
+    return "🧪 ПРЕДВАРИТЕЛЬНЫЕ КАНДИДАТЫ\n━━━━━━━━━━━━━━\n\nПубличная проверка Telegram + Fragment не обнаружила публичный профиль или collectible для этих вариантов:\n\n" +
+      potential.map((username: string) => "🟡 @" + username).join("\n") +
+      "\n\n⚠️ Это предварительный сигнал, а не подтверждение свободного имени. Не устанавливай его как гарантированно свободное: состояние может быть скрытым, зарезервированным или уже измениться.\n\nОфициальная проверка твоего поиска остаётся в очереди и выполнится после паузы Telegram.";
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function executeQueuedSearch(userId: number, chatId: number, mode: string, options: { digits?: boolean; query?: string } = {}, jobId?: number, savedQuota?: any) {
+  const candidates = await generateSearchCandidates(userId, mode, options);
 
   let quota = savedQuota ?? await db("rpc/consume_daily_search", "POST", {
     p_telegram_id: userId, p_mode: mode, p_include_digits: options.digits ?? null,
@@ -2540,11 +2584,30 @@ async function processNextQueuedUsernameSearch(): Promise<boolean> {
   try {
     const cooldownSeconds = await getMtprotoFloodCooldown();
     if (cooldownSeconds > 0) {
+      let lastError = String(job.last_error ?? "");
+      if (!lastError.startsWith("PUBLIC_FALLBACK_DONE")) {
+        try {
+          const publicMessage = await sendPublicUsernameFallback(job);
+          await show(Number(job.chat_id), publicMessage, { inline_keyboard: [
+            ...((publicMessage.includes("🟡 @") ? publicMessage.split("\n").filter((line: string) => line.startsWith("🟡 @")).map((line: string) => [{ text: line.replace("🟡 @", "@"), url: "https://t.me/" + line.replace("🟡 @", "") }]) : [])),
+            [{ text: "🔎 В меню поиска", callback_data: "menu:search" }],
+            ...backMain,
+          ] }).catch(() => null);
+          lastError = "PUBLIC_FALLBACK_DONE";
+        } catch (error) {
+          lastError = "PUBLIC_FALLBACK_DONE: " + String((error as Error)?.message ?? error).slice(0, 180);
+          await show(Number(job.chat_id),
+            "🧪 Дополнительный публичный источник сейчас недоступен. Твой официальный поиск через Telegram сохранён в очереди и продолжится после окончания ограничения.",
+            { inline_keyboard: [...backMain] }
+          ).catch(() => null);
+          console.warn("Public username fallback failed:", String((error as Error)?.message ?? error).slice(0, 180));
+        }
+      }
       await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
         status: "queued",
         started_at: null,
         next_attempt_at: new Date(Date.now() + cooldownSeconds * 1000).toISOString(),
-        last_error: "Telegram FLOOD_WAIT cooldown",
+        last_error: lastError,
       });
       return false;
     }

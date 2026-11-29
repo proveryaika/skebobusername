@@ -857,6 +857,7 @@ async function showPremium(userId: number, chatId: number, messageId: number) {
 }
 
 async function showStars(userId: number, chatId: number, messageId: number, tier: "classic" | "vip") {
+  const price = await getPremiumPrice(tier);
   await telegram("setWebhook", {
     url: SUPABASE_URL + "/functions/v1/telegram-webhook",
     secret_token: WEBHOOK_SECRET,
@@ -865,12 +866,13 @@ async function showStars(userId: number, chatId: number, messageId: number, tier
   });
   await editScreen(chatId, messageId,
     "⭐ ОПЛАТА ЗВЁЗДАМИ · " + (tier === "vip" ? "VIP" : "CLASSIC") + "\n━━━━━━━━━━━━━━\n\n" +
-    (tier === "vip" ? "⭐ 43 звезды = 1 день Premium VIP (безлимит)\n" : "⭐ 25 звёзд = 1 день Premium Classic (100 запросов/день)\n") +
+    (price.discounted ? "🏷 СКИДКА! Цена действует до " + new Date(price.expiresAt).toLocaleString("ru-RU") + "\n" : "") +
+    (tier === "vip" ? "⭐ " + price.stars + " звёзд = 1 день Premium VIP (безлимит)\n" : "⭐ " + price.stars + " звёзд = 1 день Premium Classic (100 запросов/день)\n") +
     "Чем больше звёзд — тем дольше срок.\n\n" +
     "Выбери пакет:",
     { inline_keyboard: [
-      [{ text: (tier === "vip" ? "43" : "25") + " ⭐ · 1 день", callback_data: "stars:plan:" + tier + ":1" }, { text: (tier === "vip" ? "85" : "50") + " ⭐ · 2 дня", callback_data: "stars:plan:" + tier + ":2" }],
-      [{ text: (tier === "vip" ? "170" : "100") + " ⭐ · 4 дня", callback_data: "stars:plan:" + tier + ":4" }],
+      [{ text: String(price.stars) + " ⭐ · 1 день", callback_data: "stars:plan:" + tier + ":1" }, { text: String(price.stars * 2) + " ⭐ · 2 дня", callback_data: "stars:plan:" + tier + ":2" }],
+      [{ text: String(price.stars * 4) + " ⭐ · 4 дня", callback_data: "stars:plan:" + tier + ":4" }],
       [{ text: "⬅️ Назад", callback_data: "menu:premium" }],
       ...backMain,
     ]}
@@ -879,7 +881,8 @@ async function showStars(userId: number, chatId: number, messageId: number, tier
 
 async function createStarsInvoice(userId: number, chatId: number, days: number, tier: "classic" | "vip") {
   if (!Number.isInteger(days) || days < 1 || days > 365) throw new Error("Некорректный срок Premium.");
-  const stars = Math.round(days * 25 * (tier === "vip" ? 1.7 : 1));
+  const price = await getPremiumPrice(tier);
+  const stars = Math.max(1, Math.round(days * price.stars));
   const payload = "skb-stars-" + crypto.randomUUID();
   await db("star_payments", "POST", {
     telegram_id: userId, days, stars, payload, premium_type: tier, status: "pending",
@@ -937,13 +940,15 @@ async function handleSuccessfulStarsPayment(message: any) {
 }
 
 async function showCrypto(userId: number, chatId: number, messageId: number, tier: "classic" | "vip") {
+  const price = await getPremiumPrice(tier);
   await editScreen(chatId, messageId,
     "💵 ОПЛАТА КРИПТОВАЛЮТОЙ · " + (tier === "vip" ? "VIP" : "CLASSIC") + "\n━━━━━━━━━━━━━━\n\n" +
-    (tier === "vip" ? "💵 $0.595 = 1 день Premium VIP (безлимит)\n\n" : "💵 $0.35 = 1 день Premium Classic (100 запросов/день)\n\n") +
+    (price.discounted ? "🏷 СКИДКА! Цена действует до " + new Date(price.expiresAt).toLocaleString("ru-RU") + "\n" : "") +
+    (tier === "vip" ? "💵 " + priceLabel(price.usd) + " = 1 день Premium VIP (безлимит)\n\n" : "💵 " + priceLabel(price.usd) + " = 1 день Premium Classic (100 запросов/день)\n\n") +
     "1️⃣ Выбери срок\n2️⃣ После подключения оплаты получишь счёт\n3️⃣ Премиум включится после подтверждения платежа\n\nНа сколько дней?",
     { inline_keyboard: [
-      [{ text: "1 день · $" + (tier === "vip" ? "0.60" : "0.35"), callback_data: "crypto:plan:" + tier + ":1" }, { text: "3 дня · $" + (tier === "vip" ? "1.79" : "1.05"), callback_data: "crypto:plan:" + tier + ":3" }],
-      [{ text: "7 дней · $" + (tier === "vip" ? "4.17" : "2.45"), callback_data: "crypto:plan:" + tier + ":7" }, { text: "30 дней · $" + (tier === "vip" ? "17.85" : "10.50"), callback_data: "crypto:plan:" + tier + ":30" }],
+      [{ text: "1 день · " + priceLabel(price.usd), callback_data: "crypto:plan:" + tier + ":1" }, { text: "3 дня · " + priceLabel(price.usd * 3), callback_data: "crypto:plan:" + tier + ":3" }],
+      [{ text: "7 дней · " + priceLabel(price.usd * 7), callback_data: "crypto:plan:" + tier + ":7" }, { text: "30 дней · " + priceLabel(price.usd * 30), callback_data: "crypto:plan:" + tier + ":30" }],
       [{ text: "✍️ Своё число дней", callback_data: "crypto:custom:" + tier }],
       [{ text: "⬅️ Назад", callback_data: "menu:premium" }],
       ...backMain,
@@ -1013,7 +1018,8 @@ async function createGramPayment(userId: number, days: number, chatId: number, m
     await show(chatId, "⚠️ Проверка платежей пока не настроена. Напиши в поддержку.", { inline_keyboard: [[{ text: "⬅️ К крипто-тарифам", callback_data: "menu:premium" }], ...backMain] });
     return;
   }
-  const usdAmount = Number((days * 0.35 * (tier === "vip" ? 1.7 : 1)).toFixed(2));
+  const price = await getPremiumPrice(tier);
+  const usdAmount = Number((days * price.usd).toFixed(2));
   const priceResponse = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd&include_last_updated_at=true");
   if (!priceResponse.ok) throw new Error("Не удалось получить актуальный курс GRAM. Попробуй позже.");
   const priceData = await priceResponse.json();

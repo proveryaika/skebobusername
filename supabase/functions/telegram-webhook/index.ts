@@ -2531,7 +2531,7 @@ async function processNextQueuedUsernameSearch(): Promise<boolean> {
       });
     } catch (error) {
       const message = String((error as Error)?.message ?? error).slice(0, 500);
-      const floodWait = message.match(/QUEUE_FLOOD_WAIT_(\\d+)/i);
+      const floodWait = message.match(/QUEUE_FLOOD_WAIT_(\d+)/i);
       const waitSeconds = floodWait ? Number(floodWait[1]) : 0;
       if (waitSeconds > 0) {
         await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {

@@ -834,7 +834,7 @@ async function getPremiumPrice(tier: "classic" | "vip") {
   const rows = await db("premium_discounts?select=stars_per_day,usd_per_day,expires_at&premium_type=eq." + tier + "&expires_at=gt." + encodeURIComponent(new Date().toISOString()) + "&limit=1");
   const row = rows?.[0];
   return row ? { stars: Number(row.stars_per_day), usd: Number(row.usd_per_day), expiresAt: String(row.expires_at), discounted: true }
-    : { stars: tier === "vip" ? 43 : 25, usd: tier === "vip" ? 0.60 : 0.35, expiresAt: "", discounted: false };
+    : { stars: tier === "vip" ? 43 : 25, usd: tier === "vip" ? 0.595 : 0.35, expiresAt: "", discounted: false };
 }
 function priceLabel(price: number) { return "$" + price.toFixed(2); }
 
@@ -1596,7 +1596,8 @@ async function handleMessage(message: any) {
     else if (session.state === "await_word") await runSearch(userId, chatId, "word", { query: text });
     else if (session.state === "await_mask") await runSearch(userId, chatId, "mask", { query: text });
   } catch (error) {
-    const retryCallback = session.state === "await_word" ? "mode:word"
+    const retryCallback = session.state.startsWith("await_admin_discount_") ? "admin:discount"
+      : session.state === "await_word" ? "mode:word"
       : session.state === "await_mask" ? "mode:mask"
       : session.state === "await_trap_username" ? "trap:add"
       : session.state === "await_promo_redeem_code" ? "promo:redeem"

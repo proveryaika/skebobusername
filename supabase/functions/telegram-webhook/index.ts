@@ -480,15 +480,16 @@ async function clearSession(userId: number) {
   await db("bot_sessions?telegram_id=eq." + userId, "DELETE");
 }
 
-async function grantPremiumMinutes(targetUserId: number, minutes: number) {
-  const rows = await db("profiles?select=premium_until&telegram_id=eq." + targetUserId + "&limit=1");
+async function grantPremiumMinutes(targetUserId: number, minutes: number, tier: "classic" | "vip") {
+  const rows = await db("profiles?select=premium_until,premium_type&telegram_id=eq." + targetUserId + "&limit=1");
   if (!Array.isArray(rows) || !rows.length) throw new Error("Профиль с таким ID не найден. Проверь ID и отправь его ещё раз.");
   const now = Date.now();
   const current = rows[0].premium_until ? new Date(rows[0].premium_until).getTime() : 0;
   const base = Number.isFinite(current) ? Math.max(now, current) : now;
   const until = new Date(base + minutes * 60_000).toISOString();
-  await db("profiles?telegram_id=eq." + targetUserId, "PATCH", { premium_until: until, updated_at: new Date().toISOString() });
-  return until;
+  const premium_type = current > now && rows[0].premium_type === "vip" ? "vip" : tier;
+  await db("profiles?telegram_id=eq." + targetUserId, "PATCH", { premium_until: until, premium_type, updated_at: new Date().toISOString() });
+  return { until, premium_type };
 }
 
 async function notifyOwnerPromoAttempt(user: any, code: string, status: string, details: { durationMinutes?: number; premiumUntil?: string } = {}) {
@@ -608,7 +609,7 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
   });
   if (!quota?.allowed) {
     await clearSession(userId);
-    await show(chatId, "⛔ Дневной лимит исчерпан.\n\nБесплатно доступно 5 поисковых запросов в сутки. Завтра лимит обновится.", {
+    await show(chatId, "⛔ Дневной лимит исчерпан.\n\n" + (quota?.premium_type === "classic" ? "Premium Classic: 100 запросов в сутки." : "Бесплатно доступно 5 поисковых запросов в сутки.") + " Завтра лимит обновится.", {
       inline_keyboard: [[{ text: "К режимам поиска", callback_data: "menu:search" }], ...backMain],
     });
     return;
@@ -641,10 +642,12 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
   }
   await clearSession(userId);
 
-  const remaining = quota.premium
-    ? "👑 Премиум · без дневного лимита"
-    : "🎟 Осталось сегодня · " + quota.remaining + " из 5" +
-      (quota.bonus_remaining > 0 ? "\n🎁 Бонусных запросов · " + quota.bonus_remaining : "");
+  const remaining = quota.premium_type === "vip"
+    ? "👑 Premium VIP · без дневного лимита"
+    : quota.premium_type === "classic"
+      ? "👑 Premium Classic · осталось " + quota.remaining + " из 100 запросов сегодня"
+      : "🎟 Осталось сегодня · " + quota.remaining + " из 5" +
+        (quota.bonus_remaining > 0 ? "\n🎁 Бонусных запросов · " + quota.bonus_remaining : "");
   const againCallback = mode === "word" ? "search:again:word:0" : mode === "mask" ? "search:again:mask:0" : "search:again:" + mode + ":" + (options.digits ? "1" : "0");
   if (!checked.length) {
     await show(chatId,
@@ -680,7 +683,7 @@ async function showPromoMenu(userId: number, chatId: number, messageId?: number)
 }
 async function profileScreen(userId: number, chatId: number) {
   const [profiles, history, favorites, referrals] = await Promise.all([
-    db("profiles?select=telegram_username,first_name,created_at,premium_until,premium_referral_days,referral_code,bonus_searches&telegram_id=eq." + userId + "&limit=1"),
+    db("profiles?select=telegram_username,first_name,created_at,premium_until,premium_type,premium_referral_days,referral_code,bonus_searches&telegram_id=eq." + userId + "&limit=1"),
     db("search_history?select=mode,query_text,results_count,created_at&telegram_id=eq." + userId + "&order=created_at.desc&limit=500"),
     db("favorites?select=id&telegram_id=eq." + userId),
     db("referrals?select=id,reward_status&referrer_id=eq." + userId),
@@ -692,13 +695,13 @@ async function profileScreen(userId: number, chatId: number) {
   const today = new Date().toISOString().slice(0, 10);
   const todayCount = h.filter((x: any) => String(x.created_at ?? "").slice(0, 10) === today).length;
   const premium = p.premium_until && new Date(p.premium_until).getTime() > Date.now();
-  const premiumText = premium ? "Активен до " + new Date(p.premium_until).toLocaleDateString("ru-RU") : "Не активен";
+  const premiumText = premium ? (p.premium_type === "vip" ? "VIP · безлимит · до " : "Classic · 100 запросов/день · до ") + new Date(p.premium_until).toLocaleDateString("ru-RU") : "Не активен";
   const name = p.first_name ?? p.telegram_username ?? "Пользователь";
   const text = "👤 МОЙ ПРОФИЛЬ\n━━━━━━━━━━━━━━\n\n" +
     "Имя: " + name + (p.telegram_username ? " (@" + p.telegram_username + ")" : "") + "\n" +
     "🆔 ID профиля: " + userId + "\n" +
     "Дата регистрации: " + (p.created_at ? new Date(p.created_at).toLocaleDateString("ru-RU") : "—") + "\n\n" +
-    "📊 СТАТИСТИКА\nВсего запросов: " + h.length + "\nСегодня: " + todayCount + " / " + (premium ? "∞" : String(5 + Number(p.bonus_searches ?? 0))) + "\nБонусных запросов: " + Number(p.bonus_searches ?? 0) + "\nБонусных запросов: " + Number(p.bonus_searches ?? 0) + "\nИзбранное: " + favCount + "\nПриглашено друзей: " + refCount + "\n\n" +
+    "📊 СТАТИСТИКА\nВсего запросов: " + h.length + "\nСегодня: " + todayCount + " / " + (premium ? (p.premium_type === "vip" ? "∞" : "100") : String(5 + Number(p.bonus_searches ?? 0))) + "\nБонусных запросов: " + Number(p.bonus_searches ?? 0) + "\nБонусных запросов: " + Number(p.bonus_searches ?? 0) + "\nИзбранное: " + favCount + "\nПриглашено друзей: " + refCount + "\n\n" +
     "👑 Премиум: " + premiumText + "\n" +
     "🎟 Реферальный код: " + (p.referral_code ?? "—");
   await show(chatId, text, { inline_keyboard: [
@@ -776,7 +779,7 @@ async function showWeeklyLeaderboard(userId: number, chatId: number) {
   const myPlace = leaders.findIndex((entry: any) => Number(entry.telegram_id) === userId);
   const text = "🏆 РЕЙТИНГ НЕДЕЛИ\n━━━━━━━━━━━━━━\n\n" +
     (lines.length ? lines.join("\n") : "На этой неделе пока нет подтверждённых находок.") +
-    "\n\n🎁 Награда лидеру: 3 дня Premium. Если первое место делят несколько участников — награду получают все." +
+    "\n\n🎁 Призовой фонд — 1 день Premium, который поровну делится между всеми участниками с лучшим результатом. Например, если лидеров двое — каждому по 12 часов." +
     "\n🕛 Новый сезон начинается каждый понедельник в 00:00 по Хельсинки." +
     (myPlace < 0 ? "\n\nТебя пока нет в топ-10. Продолжай искать!" : "");
   await show(chatId, text, { inline_keyboard: [[{ text: "🔄 Обновить рейтинг", callback_data: "menu:leaderboard" }], ...backMain] });
@@ -787,26 +790,24 @@ async function editScreen(chatId: number, messageId: number, text: string, reply
 }
 
 async function showPremium(userId: number, chatId: number, messageId: number) {
-  const rows = await db("profiles?select=premium_until&telegram_id=eq." + userId + "&limit=1");
+  const rows = await db("profiles?select=premium_until,premium_type&telegram_id=eq." + userId + "&limit=1");
   const until = rows?.[0]?.premium_until;
+  const tier = rows?.[0]?.premium_type ?? "classic";
   const active = until && new Date(until).getTime() > Date.now();
-  const status = active ? "✅ Активен до " + new Date(until).toLocaleDateString("ru-RU") : "❌ Не активен";
+  const status = active ? "✅ " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + " до " + new Date(until).toLocaleDateString("ru-RU") : "❌ Не активен";
   const text = "⭐ Премиум\n━━━━━━━━━━━━━━\n\n" +
     "💡 Статус · " + status + "\n\n" +
-    "💎 Что даёт Премиум\n" +
-    "▫️ Безлимит — без лимита 5/день\n" +
-    "▫️ Без ожиданий — не ждёшь завтрашнего сброса\n" +
-    "▫️ Любые режимы — слово и фильтр без остановки\n\n" +
-    "💰 Стоимость за 1 день\n⭐ Звёзды · 25\n💵 Криптовалюта · $0.35\n\n👇 Выбери способ оплаты";
+    "🟦 Premium Classic — 100 запросов в сутки\n⭐ 25 звёзд / 💵 $0.35 за день\n\n" +
+    "💎 Premium VIP — безлимитные запросы\n⭐ 43 звезды / 💵 $0.60 за день (×1,7)\n\n👇 Выбери тариф";
   await editScreen(chatId, messageId, text, { inline_keyboard: [
-    [{ text: "⭐ Звёзды", callback_data: "premium:stars" }, { text: "💵 Криптовалюта", callback_data: "premium:crypto" }],
+    [{ text: "🟦 Premium Classic", callback_data: "premium:tier:classic" }, { text: "💎 Premium VIP", callback_data: "premium:tier:vip" }],
     [{ text: "🎁 Подарить другу", callback_data: "premium:gift" }],
     [{ text: "🆓 Получить бесплатно", callback_data: "premium:free" }],
     ...backMain,
   ]});
 }
 
-async function showStars(userId: number, chatId: number, messageId: number) {
+async function showStars(userId: number, chatId: number, messageId: number, tier: "classic" | "vip") {
   await telegram("setWebhook", {
     url: SUPABASE_URL + "/functions/v1/telegram-webhook",
     secret_token: WEBHOOK_SECRET,
@@ -814,33 +815,33 @@ async function showStars(userId: number, chatId: number, messageId: number) {
     drop_pending_updates: false,
   });
   await editScreen(chatId, messageId,
-    "⭐ ОПЛАТА ЗВЁЗДАМИ\n━━━━━━━━━━━━━━\n\n" +
-    "⭐ 25 звёзд = 1 день Премиума\n" +
+    "⭐ ОПЛАТА ЗВЁЗДАМИ · " + (tier === "vip" ? "VIP" : "CLASSIC") + "\n━━━━━━━━━━━━━━\n\n" +
+    (tier === "vip" ? "⭐ 43 звезды = 1 день Premium VIP (безлимит)\n" : "⭐ 25 звёзд = 1 день Premium Classic (100 запросов/день)\n") +
     "Чем больше звёзд — тем дольше срок.\n\n" +
     "Выбери пакет:",
     { inline_keyboard: [
-      [{ text: "25 ⭐ · 1 день", callback_data: "stars:plan:1" }, { text: "50 ⭐ · 2 дня", callback_data: "stars:plan:2" }],
-      [{ text: "100 ⭐ · 4 дня", callback_data: "stars:plan:4" }],
+      [{ text: (tier === "vip" ? "43" : "25") + " ⭐ · 1 день", callback_data: "stars:plan:" + tier + ":1" }, { text: (tier === "vip" ? "85" : "50") + " ⭐ · 2 дня", callback_data: "stars:plan:" + tier + ":2" }],
+      [{ text: (tier === "vip" ? "170" : "100") + " ⭐ · 4 дня", callback_data: "stars:plan:" + tier + ":4" }],
       [{ text: "⬅️ Назад", callback_data: "menu:premium" }],
       ...backMain,
     ]}
   );
 }
 
-async function createStarsInvoice(userId: number, chatId: number, days: number) {
+async function createStarsInvoice(userId: number, chatId: number, days: number, tier: "classic" | "vip") {
   if (!Number.isInteger(days) || days < 1 || days > 365) throw new Error("Некорректный срок Premium.");
-  const stars = days * 25;
+  const stars = Math.round(days * 25 * (tier === "vip" ? 1.7 : 1));
   const payload = "skb-stars-" + crypto.randomUUID();
   await db("star_payments", "POST", {
-    telegram_id: userId, days, stars, payload, status: "pending",
+    telegram_id: userId, days, stars, payload, premium_type: tier, status: "pending",
   });
   await telegram("sendInvoice", {
     chat_id: chatId,
     title: "Skebob Username · Premium",
-    description: days + " дн. Premium без дневного лимита",
+    description: days + " дн. " + (tier === "vip" ? "Premium VIP безлимит" : "Premium Classic · 100 запросов/день"),
     payload,
     currency: "XTR",
-    prices: [{ label: "Premium · " + days + " дн.", amount: stars }],
+    prices: [{ label: (tier === "vip" ? "Premium VIP · " : "Premium Classic · ") + days + " дн.", amount: stars }],
   });
 }
 
@@ -877,7 +878,7 @@ async function handleSuccessfulStarsPayment(message: any) {
     p_charge_id: payment.telegram_payment_charge_id,
   });
   if (result?.credited) {
-    await show(message.chat.id, "🎉 Оплата получена!\n\n⭐ Списано · " + payment.total_amount + " Stars\n👑 Начислено · " + result.days + " дн. Premium\n\nСпасибо за поддержку!", mainKeyboardFor(Number(message.from?.id)));
+    await show(message.chat.id, "🎉 Оплата получена!\n\n⭐ Списано · " + payment.total_amount + " Stars\n👑 Начислено · " + result.days + " дн. " + (result.premium_type === "vip" ? "Premium VIP (безлимит)" : "Premium Classic (100 запросов/день)") + "\n\nСпасибо за поддержку!", mainKeyboardFor(Number(message.from?.id)));
   } else if (result?.reason === "already_paid") {
     await show(message.chat.id, "✅ Этот платёж уже обработан. Premium активен.", mainKeyboardFor(Number(message.from?.id)));
   } else {
@@ -886,15 +887,15 @@ async function handleSuccessfulStarsPayment(message: any) {
   }
 }
 
-async function showCrypto(userId: number, chatId: number, messageId: number) {
+async function showCrypto(userId: number, chatId: number, messageId: number, tier: "classic" | "vip") {
   await editScreen(chatId, messageId,
-    "💵 ОПЛАТА КРИПТОВАЛЮТОЙ\n━━━━━━━━━━━━━━\n\n" +
-    "💵 $0.35 = 1 день Премиума\n\n" +
+    "💵 ОПЛАТА КРИПТОВАЛЮТОЙ · " + (tier === "vip" ? "VIP" : "CLASSIC") + "\n━━━━━━━━━━━━━━\n\n" +
+    (tier === "vip" ? "💵 $0.595 = 1 день Premium VIP (безлимит)\n\n" : "💵 $0.35 = 1 день Premium Classic (100 запросов/день)\n\n") +
     "1️⃣ Выбери срок\n2️⃣ После подключения оплаты получишь счёт\n3️⃣ Премиум включится после подтверждения платежа\n\nНа сколько дней?",
     { inline_keyboard: [
-      [{ text: "1 день · $0.35", callback_data: "crypto:plan:1" }, { text: "3 дня · $1.05", callback_data: "crypto:plan:3" }],
-      [{ text: "7 дней · $2.45", callback_data: "crypto:plan:7" }, { text: "30 дней · $10.50", callback_data: "crypto:plan:30" }],
-      [{ text: "✍️ Своё число дней", callback_data: "crypto:custom" }],
+      [{ text: "1 день · $" + (tier === "vip" ? "0.60" : "0.35"), callback_data: "crypto:plan:" + tier + ":1" }, { text: "3 дня · $" + (tier === "vip" ? "1.79" : "1.05"), callback_data: "crypto:plan:" + tier + ":3" }],
+      [{ text: "7 дней · $" + (tier === "vip" ? "4.17" : "2.45"), callback_data: "crypto:plan:" + tier + ":7" }, { text: "30 дней · $" + (tier === "vip" ? "17.85" : "10.50"), callback_data: "crypto:plan:" + tier + ":30" }],
+      [{ text: "✍️ Своё число дней", callback_data: "crypto:custom:" + tier }],
       [{ text: "⬅️ Назад", callback_data: "menu:premium" }],
       ...backMain,
     ]}
@@ -958,12 +959,12 @@ async function showMyGifts(chatId: number, messageId: number) {
 
 
 
-async function createGramPayment(userId: number, days: number, chatId: number, messageId?: number) {
+async function createGramPayment(userId: number, days: number, chatId: number, messageId: number | undefined, tier: "classic" | "vip") {
   if (!TONCENTER_API_KEY) {
-    await show(chatId, "⚠️ Проверка платежей пока не настроена. Напиши в поддержку.", { inline_keyboard: [[{ text: "⬅️ К крипто-тарифам", callback_data: "premium:crypto" }], ...backMain] });
+    await show(chatId, "⚠️ Проверка платежей пока не настроена. Напиши в поддержку.", { inline_keyboard: [[{ text: "⬅️ К крипто-тарифам", callback_data: "menu:premium" }], ...backMain] });
     return;
   }
-  const usdAmount = Number((days * 0.35).toFixed(2));
+  const usdAmount = Number((days * 0.35 * (tier === "vip" ? 1.7 : 1)).toFixed(2));
   const priceResponse = await fetch("https://api.coingecko.com/api/v3/simple/price?ids=the-open-network&vs_currencies=usd&include_last_updated_at=true");
   if (!priceResponse.ok) throw new Error("Не удалось получить актуальный курс GRAM. Попробуй позже.");
   const priceData = await priceResponse.json();
@@ -984,7 +985,7 @@ async function createGramPayment(userId: number, days: number, chatId: number, m
       "content-type": "application/json", prefer: "return=representation",
     },
     body: JSON.stringify({
-      telegram_id: userId, days, usd_amount: usdAmount, gram_amount: gramAmount,
+      telegram_id: userId, days, usd_amount: usdAmount, gram_amount: gramAmount, premium_type: tier,
       nano_amount: String(nanoAmount), payment_comment: paymentComment, expires_at: expiresAt,
     }),
   });
@@ -993,7 +994,7 @@ async function createGramPayment(userId: number, days: number, chatId: number, m
   const paymentId = rows?.[0]?.id;
   if (!paymentId) throw new Error("Не удалось сохранить платёж. Попробуй ещё раз.");
   const text = "💎 ОПЛАТА GRAM\n━━━━━━━━━━━━━━\n\n" +
-    "👑 Премиум · " + days + " дн.\n" +
+    "👑 " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + " · " + days + " дн.\n" +
     "💵 Стоимость · $" + usdAmount.toFixed(2) + "\n" +
     "💎 К оплате · " + gramAmount.toFixed(9) + " GRAM\n\n" +
     "📥 Адрес получения:\n" + GRAM_RECEIVE_ADDRESS + "\n\n" +
@@ -1001,7 +1002,7 @@ async function createGramPayment(userId: number, days: number, chatId: number, m
     "⏳ Счёт действует 30 минут. Переведи точную сумму и обязательно добавь комментарий. Premium начислится только после проверки подтверждённой транзакции.";
   const markup = { inline_keyboard: [
     [{ text: "🔄 Проверить оплату", callback_data: "gram:check:" + paymentId }],
-    [{ text: "⬅️ К тарифам", callback_data: "premium:crypto" }],
+    [{ text: "⬅️ К тарифам", callback_data: "menu:premium" }],
     ...backMain,
   ]};
   if (messageId) await editScreen(chatId, messageId, text, markup);
@@ -1009,7 +1010,7 @@ async function createGramPayment(userId: number, days: number, chatId: number, m
 }
 
 async function checkGramPayment(userId: number, paymentId: string, chatId: number) {
-  const rows = await db("gram_payments?select=id,days,nano_amount,payment_comment,status,expires_at,telegram_id&id=eq." + encodeURIComponent(paymentId) + "&limit=1");
+  const rows = await db("gram_payments?select=id,days,premium_type,nano_amount,payment_comment,status,expires_at,telegram_id&id=eq." + encodeURIComponent(paymentId) + "&limit=1");
   const payment = rows?.[0];
   if (!payment || Number(payment.telegram_id) !== userId) {
     await show(chatId, "Платёж не найден.", mainKeyboardFor(userId));
@@ -1021,7 +1022,7 @@ async function checkGramPayment(userId: number, paymentId: string, chatId: numbe
   }
   if (payment.status !== "pending" || new Date(payment.expires_at).getTime() < Date.now()) {
     await db("gram_payments?id=eq." + encodeURIComponent(paymentId), "PATCH", { status: "expired" });
-    await show(chatId, "⌛ Срок счёта истёк. Создай новый платёж в разделе Premium.", { inline_keyboard: [[{ text: "Новый счёт", callback_data: "premium:crypto" }], ...backMain] });
+    await show(chatId, "⌛ Срок счёта истёк. Создай новый платёж в разделе Premium.", { inline_keyboard: [[{ text: "Новый счёт", callback_data: "menu:premium" }], ...backMain] });
     return;
   }
   const params = new URLSearchParams({ account: GRAM_RECEIVE_ADDRESS, limit: "100", sort: "desc" });
@@ -1054,7 +1055,7 @@ async function checkGramPayment(userId: number, paymentId: string, chatId: numbe
   if (!txHash) throw new Error("В транзакции отсутствует hash. Обратись в поддержку.");
   const result = await db("rpc/credit_gram_payment", "POST", { p_payment_id: paymentId, p_tx_hash: txHash });
   if (result?.credited) {
-    await show(chatId, "🎉 Оплата подтверждена!\n\n👑 Тебе начислено " + result.days + " дн. Premium. Спасибо за поддержку!", mainKeyboardFor(userId));
+    await show(chatId, "🎉 Оплата подтверждена!\n\n👑 Тебе начислено " + result.days + " дн. " + (result.premium_type === "vip" ? "Premium VIP (безлимит)" : "Premium Classic (100 запросов/день)") + ". Спасибо за поддержку!", mainKeyboardFor(userId));
   } else if (result?.reason === "already_paid") {
     await show(chatId, "✅ Этот платёж уже был обработан. Premium начислен.", mainKeyboardFor(userId));
   } else {
@@ -1168,9 +1169,21 @@ async function syncTelegramUsername(user: any) {
   });
 }
 
+function formatAwardDuration(totalSeconds: number): string {
+  const seconds = Math.max(1, Math.floor(totalSeconds));
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const parts: string[] = [];
+  if (days) parts.push(days + " " + (days === 1 ? "день" : days < 5 ? "дня" : "дней"));
+  if (hours) parts.push(hours + " " + (hours === 1 ? "час" : hours < 5 ? "часа" : "часов"));
+  if (minutes && days === 0) parts.push(minutes + " " + (minutes === 1 ? "минута" : minutes < 5 ? "минуты" : "минут"));
+  return parts.join(" ") || "меньше минуты";
+}
+
 async function notifyPendingWeeklyAward(userId: number, chatId: number) {
   const rows = await db(
-    "weekly_leaderboard?select=period_start,found_count&telegram_id=eq." + userId +
+    "weekly_leaderboard?select=period_start,found_count,awarded_duration_seconds&telegram_id=eq." + userId +
     "&premium_awarded=eq.true&notification_sent_at=is.null&order=period_start.desc&limit=1"
   );
   if (!Array.isArray(rows) || !rows.length) return;
@@ -1178,7 +1191,7 @@ async function notifyPendingWeeklyAward(userId: number, chatId: number) {
   try {
     await telegram("sendMessage", {
       chat_id: chatId,
-      text: "🏆 Вы за эту неделю показали лучший результат в поиске и получаете Premium на 3 дня!\\n\\n👑 Premium уже начислен на ваш аккаунт. Спасибо за активность!",
+      text: "🏆 Вы за эту неделю показали лучший результат в поиске и получаете Premium на " + formatAwardDuration(Number(award.awarded_duration_seconds ?? 86400)) + "!\\n\\n👑 Premium уже начислен на ваш аккаунт. Спасибо за активность!",
       reply_markup: mainKeyboardFor(userId),
     });
     await db(
@@ -1208,9 +1221,9 @@ async function handleMessage(message: any) {
       secret_token: WEBHOOK_SECRET,
       allowed_updates: ["message", "callback_query", "pre_checkout_query"],
       drop_pending_updates: false,
-      max_connections: 1,
+      max_connections: 40,
     });
-    await show(chatId, "✅ Webhook обновлён. Проверки будут выполняться в одном регионе и последовательно.", mainKeyboardFor(userId));
+    await show(chatId, "✅ Webhook обновлён. Бот принимает несколько обновлений одновременно для более быстрой реакции.", mainKeyboardFor(userId));
     return;
   }
   if (text.startsWith("/mtlogin")) {
@@ -1343,10 +1356,12 @@ async function handleMessage(message: any) {
         await show(chatId, "Профиль с ID " + targetId + " не найден. Отправь другой ID.", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:cancel" }], ...backMain] });
         return;
       }
-      await setSession(userId, "await_admin_premium_minutes", { target_telegram_id: targetId });
-      await show(chatId, "⏱ На сколько минут выдать Premium профилю " + targetId + "?\nВведи целое число от 1 до 525600 (до 1 года).", {
-        inline_keyboard: [[{ text: "Отмена", callback_data: "admin:cancel" }], ...backMain],
-      });
+      await setSession(userId, "await_admin_premium_user_id", { target_telegram_id: targetId });
+      await show(chatId, "👑 Какой Premium выдать пользователю " + targetId + "?", { inline_keyboard: [
+        [{ text: "🟦 Premium Classic · 100/день", callback_data: "admin:granttier:classic" }],
+        [{ text: "💎 Premium VIP · безлимит", callback_data: "admin:granttier:vip" }],
+        [{ text: "Отмена", callback_data: "admin:cancel" }], ...backMain,
+      ]});
       return;
     }
     else if (session.state === "await_admin_premium_minutes") {
@@ -1357,14 +1372,16 @@ async function handleMessage(message: any) {
         return;
       }
       if (!Number.isSafeInteger(targetId) || targetId <= 0) throw new Error("Сессия выдачи Premium повреждена. Начни заново.");
-      const until = await grantPremiumMinutes(targetId, minutes);
+      const tier = session.payload?.premium_type === "vip" ? "vip" : "classic";
+      const granted = await grantPremiumMinutes(targetId, minutes, tier);
+      const until = granted.until;
       await clearSession(userId);
       const durationLabel = minutes >= 1440 && minutes % 1440 === 0
         ? (minutes / 1440) + " дн."
         : minutes >= 60 && minutes % 60 === 0
           ? (minutes / 60) + " ч."
           : minutes + " мин.";
-      await show(targetId, "👑 Владелец бота выдал вам премиум на " + durationLabel + "!\n\n📅 Действует до: " + new Date(until).toLocaleString("ru-RU"), mainKeyboardFor(targetId)).catch((error) => {
+      await show(targetId, "👑 Владелец бота выдал вам " + (granted.premium_type === "vip" ? "Premium VIP" : "Premium Classic") + " на " + durationLabel + "!\n" + (granted.premium_type === "vip" ? "Безлимитные запросы." : "Лимит — 100 запросов в сутки.") + "\n📅 Действует до: " + new Date(until).toLocaleString("ru-RU"), mainKeyboardFor(targetId)).catch((error) => {
         console.error("Could not notify user about owner-granted Premium:", String((error as Error)?.message ?? error).slice(0, 180));
       });
       await show(chatId, "✅ Premium выдан!\n\n🆔 ID профиля · " + targetId + "\n⏱ Добавлено · " + durationLabel + "\n👑 Действует до · " + new Date(until).toLocaleString("ru-RU"), {
@@ -1396,13 +1413,18 @@ async function handleMessage(message: any) {
       }
       const durationMinutes = unit === "days" ? amount * 1440 : amount;
       await setSession(userId, "await_admin_promo_code", { max_uses: maxUses, duration_minutes: durationMinutes });
-      await show(chatId, "🏷 Теперь придумай название промокода (3–32 символа: латинские буквы, цифры, _ или -).", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:promo:cancel" }], ...backMain] });
+      await show(chatId, "👑 Какой тип Premium будет выдавать промокод?", { inline_keyboard: [
+        [{ text: "🟦 Classic · 100 запросов/день", callback_data: "admin:promo:tier:classic" }],
+        [{ text: "💎 VIP · безлимит", callback_data: "admin:promo:tier:vip" }],
+        [{ text: "Отмена", callback_data: "admin:promo:cancel" }], ...backMain,
+      ]});
       return;
     }
     else if (session.state === "await_admin_promo_code") {
       const code = text.toUpperCase();
       const maxUses = Number(session.payload?.max_uses);
       const durationMinutes = Number(session.payload?.duration_minutes);
+      const premiumType = session.payload?.premium_type === "vip" ? "vip" : "classic";
       if (!/^[A-Z0-9_-]{3,32}$/.test(code) || !Number.isSafeInteger(maxUses) || !Number.isSafeInteger(durationMinutes)) {
         await show(chatId, "Название должно быть 3–32 символа: латинские буквы, цифры, _ или -.", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:promo:cancel" }], ...backMain] });
         return;
@@ -1412,10 +1434,10 @@ async function handleMessage(message: any) {
         await show(chatId, "Такой промокод уже существует. Введи другое название.", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:promo:cancel" }], ...backMain] });
         return;
       }
-      await db("promo_codes", "POST", { code, max_uses: maxUses, duration_minutes: durationMinutes, created_by: BOT_OWNER_ID });
+      await db("promo_codes", "POST", { code, max_uses: maxUses, duration_minutes: durationMinutes, premium_type: premiumType, created_by: BOT_OWNER_ID });
       await clearSession(userId);
       const durationLabel = durationMinutes % 1440 === 0 ? (durationMinutes / 1440) + " дн." : durationMinutes + " мин.";
-      await show(chatId, "✅ ПРОМОКОД СОЗДАН\n\n🎟 " + code + "\n👥 Активаций: " + maxUses + "\n👑 Premium: " + durationLabel, {
+      await show(chatId, "✅ ПРОМОКОД СОЗДАН\n\n🎟 " + code + "\n👥 Активаций: " + maxUses + "\n👑 Premium " + (premiumType === "vip" ? "VIP" : "Classic") + ": " + durationLabel, {
         inline_keyboard: [[{ text: "➕ Создать ещё", callback_data: "admin:promo:create" }], [{ text: "🎟 Промокоды", callback_data: "promo:menu" }], ...backMain],
       });
       return;
@@ -1437,7 +1459,7 @@ async function handleMessage(message: any) {
       if (status === "ok") {
         const duration = Number(result.duration_minutes);
         const durationLabel = duration % 1440 === 0 ? (duration / 1440) + " дн." : duration + " мин.";
-        await show(chatId, "🎉 ПРОМОКОД АКТИВИРОВАН!\n\n👑 Premium добавлен: " + durationLabel + "\n📅 Действует до: " + new Date(result.premium_until).toLocaleString("ru-RU"), { inline_keyboard: [[{ text: "👤 Мой профиль", callback_data: "menu:profile" }], ...backMain] });
+        await show(chatId, "🎉 ПРОМОКОД АКТИВИРОВАН!\n\n👑 " + (result.premium_type === "vip" ? "Premium VIP" : "Premium Classic") + " добавлен: " + durationLabel + "\n📅 Действует до: " + new Date(result.premium_until).toLocaleString("ru-RU"), { inline_keyboard: [[{ text: "👤 Мой профиль", callback_data: "menu:profile" }], ...backMain] });
       } else {
         const errorText = status === "not_found" ? "Такого промокода нет или он отключён."
           : status === "already_used" ? "Ты уже активировал этот промокод."
@@ -1455,11 +1477,12 @@ async function handleMessage(message: any) {
       await clearSession(userId);
       if (!Number.isInteger(days) || days < 1 || days > 365) {
         await show(chatId, "Введи целое число от 1 до 365.", {
-          inline_keyboard: [[{ text: "⬅️ К тарифам", callback_data: "premium:crypto" }], ...backMain],
+          inline_keyboard: [[{ text: "⬅️ К тарифам", callback_data: "menu:premium" }], ...backMain],
         });
         return;
       }
-      await createGramPayment(userId, days, chatId);
+      const tier = session.payload?.premium_type === "vip" ? "vip" : "classic";
+      await createGramPayment(userId, days, chatId, undefined, tier);
     }
     else if (session.state === "await_word") await runSearch(userId, chatId, "word", { query: text });
     else if (session.state === "await_mask") await runSearch(userId, chatId, "mask", { query: text });
@@ -1472,7 +1495,7 @@ async function handleMessage(message: any) {
       : session.state === "await_admin_revoke_premium_id" ? "admin:revoke_premium"
       : session.state.startsWith("await_admin_promo_") ? "admin:promo:create"
       : session.state.startsWith("await_admin_") ? "admin:premium"
-      : "premium:crypto";
+      : "menu:premium";
     await show(chatId, (error as Error).message + "\n\nПопробуй ещё раз или вернись в меню.", {
       inline_keyboard: [[{ text: "Повторить ввод", callback_data: retryCallback }], ...backMain],
     });
@@ -1485,11 +1508,17 @@ async function handleCallback(callback: any) {
   const messageId = callback.message?.message_id;
   const userId = callback.from.id;
   if (!chatId || !messageId) return;
-  await syncTelegramUsername(callback.from);
-  await notifyPendingWeeklyAward(userId, chatId);
+  // Acknowledge the tap immediately so Telegram stops showing the loading spinner.
   await telegram("answerCallbackQuery", { callback_query_id: callback.id }).catch((error) => {
     console.warn("Could not acknowledge Telegram callback; continuing action:", String((error as Error)?.message ?? error).slice(0, 180));
   });
+  // Keep profile sync and award notifications off the critical path for button response.
+  EdgeRuntime.waitUntil(syncTelegramUsername(callback.from).catch((error) => {
+    console.warn("Username sync failed:", String((error as Error)?.message ?? error).slice(0, 180));
+  }));
+  EdgeRuntime.waitUntil(notifyPendingWeeklyAward(userId, chatId).catch((error) => {
+    console.warn("Pending award notification failed:", String((error as Error)?.message ?? error).slice(0, 180));
+  }));
 
   if (data === "mtproto:cancel") {
     if (userId !== BOT_OWNER_ID) return;
@@ -1534,6 +1563,15 @@ async function handleCallback(callback: any) {
     if (userId !== BOT_OWNER_ID) return;
     await setSession(userId, "await_admin_promo_uses");
     await editScreen(chatId, messageId, "🎟 СОЗДАНИЕ ПРОМОКОДА\n\nСколько раз его можно будет активировать? Введи число от 1 до 100000.", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:promo:cancel" }], ...backMain] });
+    return;
+  }
+  if (data.startsWith("admin:promo:tier:")) {
+    if (userId !== BOT_OWNER_ID) return;
+    const session = await getSession(userId);
+    if (session?.state !== "await_admin_promo_code") return;
+    const tier = data.endsWith(":vip") ? "vip" : "classic";
+    await setSession(userId, "await_admin_promo_code", { ...session.payload, premium_type: tier });
+    await editScreen(chatId, messageId, "🏷 Выбран " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + ". Теперь придумай промокод (3–32 символа: латинские буквы, цифры, _ или -).", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:promo:cancel" }], ...backMain] });
     return;
   }
   if (data.startsWith("admin:promo:unit:")) {
@@ -1593,6 +1631,18 @@ async function handleCallback(callback: any) {
     });
     return;
   }
+  if (data.startsWith("admin:granttier:")) {
+    if (userId !== BOT_OWNER_ID) return;
+    const session = await getSession(userId);
+    if (session?.state !== "await_admin_premium_user_id") return;
+    const tier = data.endsWith(":vip") ? "vip" : "classic";
+    const targetId = Number(session.payload?.target_telegram_id);
+    await setSession(userId, "await_admin_premium_minutes", { target_telegram_id: targetId, premium_type: tier });
+    await editScreen(chatId, messageId, "⏱ Выбран " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + ". На сколько минут выдать его профилю " + targetId + "?\nВведи целое число от 1 до 525600.", {
+      inline_keyboard: [[{ text: "Отмена", callback_data: "admin:cancel" }], ...backMain],
+    });
+    return;
+  }
   if (data === "admin:cancel") {
     if (userId !== BOT_OWNER_ID) return;
     await clearSession(userId);
@@ -1625,20 +1675,31 @@ async function handleCallback(callback: any) {
     );
     return;
   }
-  if (data === "premium:stars") { await showStars(userId, chatId, messageId); return; }
-  if (data === "premium:crypto") { await showCrypto(userId, chatId, messageId); return; }
+  if (data.startsWith("premium:tier:")) {
+    const tier = data.endsWith(":vip") ? "vip" : "classic";
+    await editScreen(chatId, messageId, "👑 " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + "\n\nВыбери способ оплаты:", { inline_keyboard: [
+      [{ text: "⭐ Звёзды", callback_data: "premium:stars:" + tier }, { text: "💵 Криптовалюта", callback_data: "premium:crypto:" + tier }],
+      [{ text: "⬅️ Назад", callback_data: "menu:premium" }], ...backMain,
+    ]}); return;
+  }
+  if (data.startsWith("premium:stars:")) { await showStars(userId, chatId, messageId, data.endsWith(":vip") ? "vip" : "classic"); return; }
+  if (data.startsWith("premium:crypto:")) { await showCrypto(userId, chatId, messageId, data.endsWith(":vip") ? "vip" : "classic"); return; }
   if (data === "premium:gift") { await showGift(userId, chatId, messageId); return; }
   if (data === "premium:free") { await showReferrals(userId, chatId); return; }
   if (data === "gift:stars") { await showGiftStars(chatId, messageId); return; }
   if (data === "gift:list") { await showMyGifts(chatId, messageId); return; }
   if (data.startsWith("stars:plan:")) {
-    const days = Number(data.split(":")[2]);
-    if ([1,2,4].includes(days)) await createStarsInvoice(userId, chatId, days);
+    const parts = data.split(":");
+    const tier = parts[2] === "vip" ? "vip" : "classic";
+    const days = Number(parts[3] ?? parts[2]);
+    if ([1,2,4].includes(days)) await createStarsInvoice(userId, chatId, days, tier);
     return;
   }
   if (data.startsWith("crypto:plan:")) {
-    const days = Number(data.split(":")[2]);
-    if ([1,3,7,30].includes(days)) await createGramPayment(userId, days, chatId, messageId);
+    const parts = data.split(":");
+    const tier = parts[2] === "vip" ? "vip" : "classic";
+    const days = Number(parts[3] ?? parts[2]);
+    if ([1,3,7,30].includes(days)) await createGramPayment(userId, days, chatId, messageId, tier);
     return;
   }
   if (data.startsWith("gram:check:")) {
@@ -1647,15 +1708,16 @@ async function handleCallback(callback: any) {
     } catch (error) {
       const message = error instanceof Error ? error.message : "Не удалось проверить платёж.";
       await editScreen(chatId, messageId, "⚠️ ПРОВЕРКА ОПЛАТЫ\n━━━━━━━━━━━━━━\n\n" + message, {
-        inline_keyboard: [[{ text: "🔄 Повторить проверку", callback_data: data }], [{ text: "⬅️ К тарифам", callback_data: "premium:crypto" }], ...backMain],
+        inline_keyboard: [[{ text: "🔄 Повторить проверку", callback_data: data }], [{ text: "⬅️ К тарифам", callback_data: "menu:premium" }], ...backMain],
       });
     }
     return;
   }
-  if (data === "crypto:custom") {
-    await setSession(userId, "await_premium_days", { kind: "crypto_custom_days" });
-    await editScreen(chatId, messageId, "✍️ Введи количество дней Премиума числом (от 1 до 365).\n\nПокажу стоимость. Оплата будет подключена следующим этапом.", {
-      inline_keyboard: [[{ text: "⬅️ Назад", callback_data: "premium:crypto" }], ...backMain],
+  if (data.startsWith("crypto:custom:")) {
+    const tier = data.endsWith(":vip") ? "vip" : "classic";
+    await setSession(userId, "await_premium_days", { kind: "crypto_custom_days", premium_type: tier });
+    await editScreen(chatId, messageId, "✍️ Введи количество дней " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + " числом (от 1 до 365).\n\nVIP — $0.595 за день до округления; Classic — $0.35.", {
+      inline_keyboard: [[{ text: "⬅️ Назад", callback_data: "premium:crypto:" + tier }], ...backMain],
     });
     return;
   }
@@ -1772,7 +1834,7 @@ Deno.serve(async (req: Request) => {
       body: JSON.stringify({
         url: SUPABASE_URL + "/functions/v1/telegram-webhook?forceFunctionRegion=eu-west-2", secret_token: WEBHOOK_SECRET,
         allowed_updates: ["message", "callback_query", "pre_checkout_query"], drop_pending_updates: false,
-        max_connections: 1,
+        max_connections: 40,
       }),
     });
     const result = await response.json();

@@ -355,7 +355,7 @@ async function processWeeklyAwardNotifications() {
   }
 }
 
-async function copyBroadcastMessage(chatId: number, sourceChatId: number, sourceMessageId: number): Promise<boolean> {
+async function copyBroadcastMessage(chatId: number, sourceChatId: number, sourceMessageId: number): Promise<number | null> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const response = await fetch("https://api.telegram.org/bot" + BOT_TOKEN + "/copyMessage", {
       method: "POST",
@@ -363,18 +363,54 @@ async function copyBroadcastMessage(chatId: number, sourceChatId: number, source
       body: JSON.stringify({ chat_id: chatId, from_chat_id: sourceChatId, message_id: sourceMessageId }),
     });
     const data = await response.json();
-    if (response.ok && data.ok) return true;
+    if (response.ok && data.ok) return Number(data.result?.message_id ?? 0) || null;
     const errorCode = Number(data?.error_code ?? response.status);
     if (errorCode === 429) {
       const retryAfter = Math.max(1, Math.min(60, Number(data?.parameters?.retry_after ?? 2)));
       await new Promise((resolve) => setTimeout(resolve, retryAfter * 1000 + 250));
       continue;
     }
-    if (errorCode === 400 || errorCode === 403) return false;
+    if (errorCode === 400 || errorCode === 403) return null;
     console.warn("Broadcast copy failed", { errorCode });
     return false;
   }
-  return false;
+  return null;
+}
+
+async function deleteLastBroadcast(chatId: number) {
+  const runs = await db("broadcast_runs?select=id,status,sent,failed,deleted&order=created_at.desc&limit=1");
+  if (!Array.isArray(runs) || !runs.length) {
+    await show(chatId, "ℹ️ Пока нет рассылок, отправленных с сохранением ID сообщений.", mainKeyboardFor(BOT_OWNER_ID));
+    return;
+  }
+  const run = runs[0];
+  if (run.status === "running" || run.status === "deleting") {
+    await show(chatId, "⏳ Последняя рассылка ещё выполняется. Удаление пока недоступно.", mainKeyboardFor(BOT_OWNER_ID));
+    return;
+  }
+  const runId = String(run.id);
+  await db("broadcast_runs?id=eq." + encodeURIComponent(runId), "PATCH", { status: "deleting" });
+  let deleted = 0, failed = 0;
+  try {
+    while (true) {
+      const rows = await db("broadcast_deliveries?select=id,chat_id,message_id&run_id=eq." + encodeURIComponent(runId) + "&deleted_at=is.null&order=id.asc&limit=100");
+      if (!Array.isArray(rows) || !rows.length) break;
+      for (const row of rows) {
+        try {
+          await telegram("deleteMessage", { chat_id: Number(row.chat_id), message_id: Number(row.message_id) });
+          await db("broadcast_deliveries?id=eq." + row.id, "PATCH", { deleted_at: new Date().toISOString() });
+          deleted++;
+        } catch (_error) {
+          failed++;
+        }
+      }
+    }
+    await db("broadcast_runs?id=eq." + encodeURIComponent(runId), "PATCH", { status: failed ? "partially_deleted" : "deleted", deleted });
+    await show(chatId, "🗑 УДАЛЕНИЕ РАССЫЛКИ ЗАВЕРШЕНО\n━━━━━━━━━━━━━━\n\n✅ Удалено: " + deleted + "\n⚠️ Не удалось удалить: " + failed + "\n\nTelegram может запрещать удаление старых сообщений (старше 48 часов).", mainKeyboardFor(BOT_OWNER_ID));
+  } catch (error) {
+    await db("broadcast_runs?id=eq." + encodeURIComponent(runId), "PATCH", { status: "partially_deleted", deleted }).catch(() => null);
+    await show(chatId, "⚠️ Удаление остановилось из-за ошибки. Удалено: " + deleted + ". Попробуй ещё раз.", mainKeyboardFor(BOT_OWNER_ID));
+  }
 }
 
 async function runBroadcastBatch(job: any) {
@@ -383,6 +419,8 @@ async function runBroadcastBatch(job: any) {
   let lastId = Number(job.last_id ?? 0);
   let sent = Number(job.sent ?? 0);
   let failed = Number(job.failed ?? 0);
+  const runId = String(job.run_id ?? "");
+  if (!/^[0-9a-f-]{36}$/i.test(runId)) throw new Error("Не указан ID рассылки.");
   if (!Number.isSafeInteger(sourceChatId) || !Number.isSafeInteger(sourceMessageId) ||
       !Number.isSafeInteger(lastId) || !Number.isSafeInteger(sent) || !Number.isSafeInteger(failed)) {
     throw new Error("Некорректные параметры глобальной рассылки.");
@@ -394,8 +432,12 @@ async function runBroadcastBatch(job: any) {
       const targetId = Number(row.telegram_id);
       lastId = targetId;
       if (!Number.isSafeInteger(targetId) || targetId <= 0 || targetId === BOT_OWNER_ID) continue;
-      if (await copyBroadcastMessage(targetId, sourceChatId, sourceMessageId)) sent++;
-      else failed++;
+      const copiedMessageId = await copyBroadcastMessage(targetId, sourceChatId, sourceMessageId);
+      if (copiedMessageId) {
+        sent++;
+        await db("broadcast_deliveries", "POST", { run_id: runId, chat_id: targetId, message_id: copiedMessageId });
+      } else failed++;
+      await db("broadcast_runs?id=eq." + encodeURIComponent(runId), "PATCH", { sent, failed });
       await new Promise((resolve) => setTimeout(resolve, 40));
     }
     if (rows.length === 250) {
@@ -405,16 +447,18 @@ async function runBroadcastBatch(job: any) {
         headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": WEBHOOK_SECRET },
         body: JSON.stringify({
           __broadcast_worker: true, source_chat_id: sourceChatId, source_message_id: sourceMessageId,
-          last_id: lastId, sent, failed,
+          run_id: runId, last_id: lastId, sent, failed,
         }),
       });
       if (!response.ok) throw new Error("Не удалось запустить следующий пакет рассылки: HTTP " + response.status);
       return;
     }
+    await db("broadcast_runs?id=eq." + encodeURIComponent(runId), "PATCH", { status: "completed", sent, failed });
     await show(sourceChatId,
       "✅ ГЛОБАЛЬНАЯ РАССЫЛКА ЗАВЕРШЕНА\n━━━━━━━━━━━━━━\n\n📨 Доставлено: " + sent + "\n⚠️ Не доставлено: " + failed,
       mainKeyboardFor(BOT_OWNER_ID));
   } catch (error) {
+    await db("broadcast_runs?id=eq." + encodeURIComponent(runId), "PATCH", { status: "failed", sent, failed }).catch(() => null);
     console.error("Global broadcast failed:", String((error as Error)?.message ?? error).slice(0, 250));
     await show(sourceChatId,
       "⚠️ Рассылка остановилась из-за технической ошибки.\n\nУже доставлено: " + sent + "\nНе доставлено: " + failed + "\nПоследний обработанный ID: " + lastId,
@@ -753,6 +797,7 @@ async function profileScreen(userId: number, chatId: number) {
     [{ text: "🎟 Промокоды", callback_data: "promo:menu" }],
     ...(isBotAdmin(userId) ? [
       [{ text: "📢 Глобальное сообщение", callback_data: "admin:broadcast" }],
+      [{ text: "🗑 Удалить последнюю рассылку", callback_data: "admin:broadcast:delete_last" }],
       [{ text: "🔎 Узнать ID", callback_data: "admin:lookup_username" }, { text: "🧹 Забрать Premium", callback_data: "admin:revoke_premium" }],
       [{ text: "➕ Создать промокод", callback_data: "admin:promo:create" }]
     ] : []),
@@ -1399,8 +1444,10 @@ async function handleMessage(message: any) {
         return;
       }
       await clearSession(userId);
+      const runId = crypto.randomUUID();
+      await db("broadcast_runs", "POST", { id: runId, status: "running", sent: 0, failed: 0 });
       EdgeRuntime.waitUntil(runBroadcastBatch({
-        source_chat_id: chatId, source_message_id: message.message_id, last_id: 0, sent: 0, failed: 0,
+        run_id: runId, source_chat_id: chatId, source_message_id: message.message_id, last_id: 0, sent: 0, failed: 0,
       }));
       await show(chatId, "🚀 Глобальная рассылка запущена!\n\nСообщение отправляется пользователям бота. Я пришлю итоговую статистику после завершения.", mainKeyboardFor(userId));
       return;
@@ -1661,6 +1708,11 @@ async function handleCallback(callback: any) {
     await editScreen(chatId, messageId,
       "📢 ГЛОБАЛЬНОЕ СООБЩЕНИЕ\n━━━━━━━━━━━━━━\n\nОтправь одним сообщением текст, фото, видео или другой материал — я скопирую его всем пользователям бота.\n\nДля отмены нажми кнопку ниже.",
       { inline_keyboard: [[{ text: "✖ Отменить рассылку", callback_data: "admin:broadcast:cancel" }], ...backMain] });
+    return;
+  }
+  if (data === "admin:broadcast:delete_last") {
+    if (userId !== BOT_OWNER_ID) return;
+    await deleteLastBroadcast(chatId);
     return;
   }
   if (data === "admin:broadcast:cancel") {

@@ -887,9 +887,15 @@ async function editScreen(chatId: number, messageId: number, text: string, reply
 async function getPremiumPrice(tier: "classic" | "vip", userId?: number) {
   const rows = await db("premium_discounts?select=stars_per_day,usd_per_day,expires_at&premium_type=eq." + tier + "&expires_at=gt." + encodeURIComponent(new Date().toISOString()) + "&limit=1");
   const row = rows?.[0];
-  const base = row
-    ? { stars: Number(row.stars_per_day), usd: Number(row.usd_per_day), expiresAt: String(row.expires_at), discounted: true }
-    : { stars: tier === "vip" ? 43 : 25, usd: tier === "vip" ? 0.595 : 0.35, expiresAt: "", discounted: false };
+  const base = {
+    stars: row ? Number(row.stars_per_day) : tier === "vip" ? 43 : 25,
+    usd: row ? Number(row.usd_per_day) : tier === "vip" ? 0.595 : 0.35,
+    expiresAt: row ? String(row.expires_at) : "",
+    discounted: Boolean(row),
+    personalDiscounted: false,
+    personalOfferId: "",
+    personalExpiresAt: "",
+  };
   if (!userId) return base;
   const offers = await db("personal_premium_offers?select=id,discount_percent,expires_at&telegram_id=eq." + userId + "&status=eq.active&expires_at=gt." + encodeURIComponent(new Date().toISOString()) + "&order=created_at.desc&limit=1");
   const offer = offers?.[0];
@@ -925,8 +931,12 @@ async function showPremium(userId: number, chatId: number, messageId: number) {
   const tier = rows?.[0]?.premium_type ?? "classic";
   const active = until && new Date(until).getTime() > Date.now();
   const status = active ? "✅ " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + " до " + new Date(until).toLocaleDateString("ru-RU") : "❌ Не активен";
-  const classicText = classicPrice.discounted ? "🏷 СКИДКА · " + classicPrice.stars + " ⭐ / " + priceLabel(classicPrice.usd) + " за день" : "⭐ 25 звёзд / 💵 $0.35 за день";
-  const vipText = vipPrice.discounted ? "🏷 СКИДКА · " + vipPrice.stars + " ⭐ / " + priceLabel(vipPrice.usd) + " за день" : "⭐ 43 звезды / 💵 $0.60 за день";
+  const classicText = classicPrice.personalDiscounted
+    ? "🎁 −10% · " + classicPrice.stars + " ⭐ / " + priceLabel(classicPrice.usd) + " за день"
+    : classicPrice.discounted ? "🏷 СКИДКА · " + classicPrice.stars + " ⭐ / " + priceLabel(classicPrice.usd) + " за день" : "⭐ 25 звёзд / 💵 $0.35 за день";
+  const vipText = vipPrice.personalDiscounted
+    ? "🎁 −10% · " + vipPrice.stars + " ⭐ / " + priceLabel(vipPrice.usd) + " за день"
+    : vipPrice.discounted ? "🏷 СКИДКА · " + vipPrice.stars + " ⭐ / " + priceLabel(vipPrice.usd) + " за день" : "⭐ 43 звезды / 💵 $0.60 за день";
   const personalOfferText = classicPrice.personalDiscounted || vipPrice.personalDiscounted
     ? "🎁 ТВОЯ ПЕРСОНАЛЬНАЯ СКИДКА −10% · до " + new Date(String(classicPrice.personalExpiresAt ?? vipPrice.personalExpiresAt)).toLocaleString("ru-RU") + "\n\n"
     : "";
@@ -1497,7 +1507,7 @@ async function handleMessage(message: any) {
     }
     else if (session.state === "await_admin_personal_offer_user_id") {
       const targetId = Number(text);
-      if (!/^\\d+$/.test(text) || !Number.isSafeInteger(targetId) || targetId <= 0) {
+      if (!/^\d+$/.test(text) || !Number.isSafeInteger(targetId) || targetId <= 0) {
         await show(chatId, "Введи корректный числовой Telegram ID.", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:cancel" }], ...backMain] });
         return;
       }
@@ -1506,7 +1516,12 @@ async function handleMessage(message: any) {
         await show(chatId, "Пользователь с ID " + targetId + " не найден. Он должен хотя бы раз запустить бота.", { inline_keyboard: [[{ text: "Повторить", callback_data: "admin:personal_offer" }], ...backMain] });
         return;
       }
-      await db("personal_premium_offers?telegram_id=eq." + targetId + "&status=in.(active,reserved)", "PATCH", { status: "expired", reserved_until: null });
+      const pendingOffer = await db("personal_premium_offers?select=id&telegram_id=eq." + targetId + "&status=eq.reserved&reserved_until=gt." + encodeURIComponent(new Date().toISOString()) + "&limit=1");
+      if (Array.isArray(pendingOffer) && pendingOffer.length) {
+        await show(chatId, "У пользователя уже есть неоплаченный счёт с персональной скидкой. Дождись его завершения или окончания 30 минут и повтори отправку.", { inline_keyboard: [[{ text: "Повторить позже", callback_data: "admin:personal_offer" }], ...backMain] });
+        return;
+      }
+      await db("personal_premium_offers?telegram_id=eq." + targetId + "&status=eq.active", "PATCH", { status: "expired" });
       const expiresAt = new Date(Date.now() + 48 * 60 * 60 * 1000).toISOString();
       await db("personal_premium_offers", "POST", {
         telegram_id: targetId, discount_percent: 10, status: "active",

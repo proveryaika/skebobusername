@@ -13,6 +13,9 @@ const TELEGRAM_SESSION_ENCRYPTION_KEY = Deno.env.get("TELEGRAM_SESSION_ENCRYPTIO
 const GRAM_RECEIVE_ADDRESS = "UQDVnyA5v_uLgb7lh_JRe5RfPVhj0MebqrRt0LdlJkavsQuP";
 
 const BOT_OWNER_ID = 8032877285;
+// The owner is the only administrator currently configured for this bot.
+const BOT_ADMIN_IDS = new Set<number>([BOT_OWNER_ID]);
+function isBotAdmin(userId: number) { return BOT_ADMIN_IDS.has(userId); }
 const baseMainKeyboard = [
   [{ text: "🔍 Поиск", callback_data: "menu:search" }],
   [{ text: "👤 Профиль", callback_data: "menu:profile" }, { text: "👥 Рефералы", callback_data: "menu:referrals" }],
@@ -22,7 +25,13 @@ const baseMainKeyboard = [
 function mainKeyboardFor(userId: number) {
   return { inline_keyboard: [
     ...baseMainKeyboard,
-    ...(userId === BOT_OWNER_ID ? [[{ text: "👥 Пользователи", callback_data: "admin:users:0" }], [{ text: "🛠 Выдать премиум по ID", callback_data: "admin:premium" }], [{ text: "🎟 Создать промокод", callback_data: "admin:promo:create" }]] : []),
+    ...(isBotAdmin(userId) ? [
+      [{ text: "👥 Пользователи", callback_data: "admin:users:0" }],
+      [{ text: "🛠 Выдать премиум по ID", callback_data: "admin:premium" }],
+      [{ text: "🔎 Узнать ID", callback_data: "admin:lookup_username" }],
+      [{ text: "🧹 Забрать Premium", callback_data: "admin:revoke_premium" }],
+      [{ text: "🎟 Создать промокод", callback_data: "admin:promo:create" }]
+    ] : []),
   ] };
 }
 const backMain = [[{ text: "Главное меню", callback_data: "menu:home" }]];
@@ -697,7 +706,11 @@ async function profileScreen(userId: number, chatId: number) {
     [{ text: "👥 Мои рефералы", callback_data: "menu:referrals" }],
     [{ text: "🏆 Рейтинг недели", callback_data: "menu:leaderboard" }],
     [{ text: "🎟 Промокоды", callback_data: "promo:menu" }],
-    ...(userId === BOT_OWNER_ID ? [[{ text: "📢 Глобальное сообщение", callback_data: "admin:broadcast" }], [{ text: "➕ Создать промокод", callback_data: "admin:promo:create" }]] : []),
+    ...(isBotAdmin(userId) ? [
+      [{ text: "📢 Глобальное сообщение", callback_data: "admin:broadcast" }],
+      [{ text: "🔎 Узнать ID", callback_data: "admin:lookup_username" }, { text: "🧹 Забрать Premium", callback_data: "admin:revoke_premium" }],
+      [{ text: "➕ Создать промокод", callback_data: "admin:promo:create" }]
+    ] : []),
     ...backMain,
   ]});
 }
@@ -753,18 +766,23 @@ async function showWeeklyLeaderboard(userId: number, chatId: number) {
   const leaders = Array.isArray(result?.leaders) ? result.leaders : [];
   const medals = ["🥇", "🥈", "🥉"];
   const lines = leaders.map((entry: any, index: number) =>
-    (medals[index] ?? (String(index + 1) + ".")) + " " + String(entry.name ?? "Пользователь") +
+    (medals[index] ?? (String(index + 1) + ".")) + " " +
+    (isBotAdmin(Number(entry.telegram_id)) ? "☑️ " : "") +
+    String(entry.name ?? "Пользователь") +
     (entry.username ? " (@" + entry.username + ")" : "") +
     " — " + Number(entry.found_count ?? 0) + " найдено" +
     (Number(entry.telegram_id) === userId ? "  ← ты" : "")
   );
+  const adminButtons = leaders
+    .filter((entry: any) => isBotAdmin(Number(entry.telegram_id)))
+    .map((entry: any) => [{ text: "☑️ " + String(entry.name ?? "Администратор"), callback_data: "leaderboard:admin:" + String(entry.telegram_id) }]);
   const myPlace = leaders.findIndex((entry: any) => Number(entry.telegram_id) === userId);
   const text = "🏆 РЕЙТИНГ НЕДЕЛИ\n━━━━━━━━━━━━━━\n\n" +
     (lines.length ? lines.join("\n") : "На этой неделе пока нет подтверждённых находок.") +
     "\n\n🎁 Награда лидеру: 3 дня Premium. Если первое место делят несколько участников — награду получают все." +
     "\n🕛 Новый сезон начинается каждый понедельник в 00:00 по Хельсинки." +
     (myPlace < 0 ? "\n\nТебя пока нет в топ-10. Продолжай искать!" : "");
-  await show(chatId, text, { inline_keyboard: [[{ text: "🔄 Обновить рейтинг", callback_data: "menu:leaderboard" }], ...backMain] });
+  await show(chatId, text, { inline_keyboard: [...adminButtons, [{ text: "🔄 Обновить рейтинг", callback_data: "menu:leaderboard" }], ...backMain] });
 }
 
 async function editScreen(chatId: number, messageId: number, text: string, reply_markup: unknown) {
@@ -1230,7 +1248,51 @@ async function handleMessage(message: any) {
     return;
   }
   try {
-    if (session.state === "await_admin_broadcast_message") {
+    if (session.state === "await_admin_lookup_username") {
+      const username = text.replace(/^@/, "").toLowerCase();
+      if (!/^[a-z][a-z0-9_]{4,31}$/.test(username)) {
+        await show(chatId, "Введи корректный Telegram username: от 5 до 32 символов, латинские буквы, цифры и _. Можно с @.", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:cancel" }], ...backMain] });
+        return;
+      }
+      const matches = await db("profiles?select=telegram_id,telegram_username,first_name,last_name&telegram_username=ilike." + encodeURIComponent(username) + "&limit=1");
+      if (!Array.isArray(matches) || !matches.length) {
+        await show(chatId, "❌ Пользователь @" + username + " не найден среди пользователей бота. ID можно узнать, если человек уже запускал UsernameHunt и его username сохранён в профиле.", { inline_keyboard: [[{ text: "🔎 Проверить другой username", callback_data: "admin:lookup_username" }], ...backMain] });
+        return;
+      }
+      const target = matches[0];
+      await clearSession(userId);
+      const fullName = [target.first_name, target.last_name].filter(Boolean).join(" ") || "Пользователь";
+      const targetUsername = target.telegram_username ? "@" + target.telegram_username : "username не указан";
+      const targetId = String(target.telegram_id);
+      await show(chatId, "✅ ПОЛЬЗОВАТЕЛЬ НАЙДЕН\n━━━━━━━━━━━━━━\n\n👤 " + fullName + "\n🔗 " + targetUsername + "\n🆔 Telegram ID: " + targetId + "\n\nНажми кнопку ниже — ID скопируется.", {
+        inline_keyboard: [
+          [{ text: "📋 Скопировать ID · " + targetId, copy_text: { text: targetId } }],
+          [{ text: "🔎 Узнать другой ID", callback_data: "admin:lookup_username" }],
+          ...backMain
+        ]
+      });
+      return;
+    }
+    else if (session.state === "await_admin_revoke_premium_id") {
+      const targetId = Number(text);
+      if (!/^\d+$/.test(text) || !Number.isSafeInteger(targetId) || targetId <= 0) {
+        await show(chatId, "Введи корректный числовой Telegram ID.", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:cancel" }], ...backMain] });
+        return;
+      }
+      const target = await db("profiles?select=telegram_id,premium_until&telegram_id=eq." + targetId + "&limit=1");
+      if (!Array.isArray(target) || !target.length) {
+        await show(chatId, "Профиль с ID " + targetId + " не найден. Отправь другой ID.", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:cancel" }], ...backMain] });
+        return;
+      }
+      await db("profiles?telegram_id=eq." + targetId, "PATCH", { premium_until: null, updated_at: new Date().toISOString() });
+      await clearSession(userId);
+      const wasActive = target[0].premium_until && new Date(target[0].premium_until).getTime() > Date.now();
+      await show(chatId, (wasActive ? "✅ Premium пользователя обнулён." : "ℹ️ У пользователя Premium уже не был активен.") + "\n\n🆔 Telegram ID · " + targetId + "\n👑 Новый статус · Не активен", {
+        inline_keyboard: [[{ text: "🧹 Забрать ещё", callback_data: "admin:revoke_premium" }], ...backMain]
+      });
+      return;
+    }
+    else if (session.state === "await_admin_broadcast_message") {
       if (userId !== BOT_OWNER_ID || message.chat.type !== "private") {
         await clearSession(userId);
         await show(chatId, "⛔ Нет доступа.", mainKeyboardFor(userId));
@@ -1377,6 +1439,8 @@ async function handleMessage(message: any) {
       : session.state === "await_mask" ? "mode:mask"
       : session.state === "await_trap_username" ? "trap:add"
       : session.state === "await_promo_redeem_code" ? "promo:redeem"
+      : session.state === "await_admin_lookup_username" ? "admin:lookup_username"
+      : session.state === "await_admin_revoke_premium_id" ? "admin:revoke_premium"
       : session.state.startsWith("await_admin_promo_") ? "admin:promo:create"
       : session.state.startsWith("await_admin_") ? "admin:premium"
       : "premium:crypto";
@@ -1457,6 +1521,37 @@ async function handleCallback(callback: any) {
     await editScreen(chatId, messageId, "Создание промокода отменено.", { inline_keyboard: [[{ text: "🎟 Промокоды", callback_data: "promo:menu" }], ...backMain] });
     return;
   }
+  if (data === "admin:lookup_username") {
+    if (!isBotAdmin(userId)) {
+      await telegram("answerCallbackQuery", { callback_query_id: callback.id, text: "Нет доступа", show_alert: true }).catch(() => null);
+      return;
+    }
+    await setSession(userId, "await_admin_lookup_username");
+    await editScreen(chatId, messageId, "🔎 УЗНАТЬ ID ПОЛЬЗОВАТЕЛЯ\n━━━━━━━━━━━━━━\n\nОтправь username пользователя Telegram с @ или без.\n\nПользователь должен хотя бы один раз запустить UsernameHunt, чтобы его профиль был известен боту.", {
+      inline_keyboard: [[{ text: "Отмена", callback_data: "admin:cancel" }], ...backMain]
+    });
+    return;
+  }
+  if (data === "admin:revoke_premium") {
+    if (!isBotAdmin(userId)) {
+      await telegram("answerCallbackQuery", { callback_query_id: callback.id, text: "Нет доступа", show_alert: true }).catch(() => null);
+      return;
+    }
+    await setSession(userId, "await_admin_revoke_premium_id");
+    await editScreen(chatId, messageId, "🧹 ЗАБРАТЬ PREMIUM\n━━━━━━━━━━━━━━\n\nОтправь Telegram ID пользователя. Его Premium будет полностью обнулён.", {
+      inline_keyboard: [[{ text: "Отмена", callback_data: "admin:cancel" }], ...backMain]
+    });
+    return;
+  }
+  if (data.startsWith("leaderboard:admin:")) {
+    const targetId = Number(data.slice("leaderboard:admin:".length));
+    if (!Number.isSafeInteger(targetId) || !isBotAdmin(targetId)) {
+      await telegram("answerCallbackQuery", { callback_query_id: callback.id, text: "Администратор не найден", show_alert: true }).catch(() => null);
+      return;
+    }
+    await show(chatId, "☑️ Это администратор бота.\n\nАдминистраторы отображаются в рейтинге, но не получают Premium за призовые места.", mainKeyboardFor(userId));
+    return;
+  }
   if (data === "admin:premium") {
     if (userId !== BOT_OWNER_ID) {
       await telegram("answerCallbackQuery", { callback_query_id: callback.id, text: "Нет доступа", show_alert: true });
@@ -1471,7 +1566,7 @@ async function handleCallback(callback: any) {
   if (data === "admin:cancel") {
     if (userId !== BOT_OWNER_ID) return;
     await clearSession(userId);
-    await editScreen(chatId, messageId, "Выдача Premium отменена.", { inline_keyboard: [[{ text: "В меню", callback_data: "menu:home" }], ...backMain] });
+    await editScreen(chatId, messageId, "Действие отменено.", { inline_keyboard: [[{ text: "В меню", callback_data: "menu:home" }], ...backMain] });
     return;
   }
 

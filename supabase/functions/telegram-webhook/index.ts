@@ -831,6 +831,18 @@ function againSearchCallback(mode: string, digits: boolean): string {
 async function runSearch(userId: number, chatId: number, mode: string, options: { digits?: boolean; query?: string } = {}) {
   let candidates: string[];
   const searchMode = await getSearchMode(userId);
+  const cooldownSeconds = await getMtprotoFloodCooldown();
+  if (cooldownSeconds > 0) {
+    await clearSession(userId);
+    await show(chatId, "⛔ Telegram временно заблокировал проверки для всех пользователей. Осталось примерно " + Math.ceil(cooldownSeconds / 60) + " мин. Повторный запуск сейчас не поможет — дождись окончания паузы.", { inline_keyboard: [...backMain] });
+    return;
+  }
+  const lock = await db("rpc/acquire_mtproto_check_lock", "POST", {});
+  if (lock !== true && !(Array.isArray(lock) && lock.length > 0)) {
+    await clearSession(userId);
+    await show(chatId, "⏳ Сейчас выполняется поиск у другого пользователя. Чтобы не перегружать общий Telegram-аккаунт, дождись окончания текущей проверки и попробуй снова через минуту. Попытка не списана.", { inline_keyboard: [...backMain] });
+    return;
+  }
   if (mode === "length_5") candidates = searchMode === "readable" && !options.digits
     ? unique(Array.from({ length: 240 }, () => generateReadable(5))) : generateByLength(5, options.digits ?? false, 240);
   else if (mode === "length_6") candidates = searchMode === "readable" && !options.digits
@@ -875,6 +887,8 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
       { inline_keyboard: [[{ text: "🔄 Повторить", callback_data: againSearchCallback(mode, options.digits ?? false) }], ...backMain] }
     );
     return;
+  } finally {
+    await db("rpc/release_mtproto_check_lock", "POST", {}).catch((e) => console.error("MTProto lock release failed:", String(e)));
   }
 
   const queryText = options.query ?? (mode === "length_5" || mode === "length_6" ? (options.digits ? "с цифрами" : "только буквы") : mode);

@@ -2488,12 +2488,12 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
   }
 }
 
-async function processNextQueuedUsernameSearch() {
+async function processNextQueuedUsernameSearch(): Promise<boolean> {
   const claimed = await db("rpc/claim_next_username_search_job", "POST", {});
   const job = claimed && typeof claimed === "object" && !Array.isArray(claimed)
     ? claimed
     : Array.isArray(claimed) ? claimed[0] : null;
-  if (!job || !job.id) return;
+  if (!job || !job.id) return false;
 
   const releaseWorker = async () => {
     await db("rpc/release_username_search_worker", "POST", {}).catch((e) => console.error("Queue worker unlock failed:", String(e)));
@@ -2507,7 +2507,7 @@ async function processNextQueuedUsernameSearch() {
         next_attempt_at: new Date(Date.now() + cooldownSeconds * 1000).toISOString(),
         last_error: "Telegram FLOOD_WAIT cooldown",
       });
-      return;
+      return false;
     }
 
     const lock = await db("rpc/acquire_mtproto_check_lock", "POST", {});
@@ -2518,7 +2518,7 @@ async function processNextQueuedUsernameSearch() {
         next_attempt_at: new Date(Date.now() + 15000).toISOString(),
         last_error: "MTProto account is busy",
       });
-      return;
+      return false;
     }
 
     try {
@@ -2541,6 +2541,7 @@ async function processNextQueuedUsernameSearch() {
     } finally {
       await db("rpc/release_mtproto_check_lock", "POST", {}).catch((e) => console.error("MTProto lock release failed:", String(e)));
     }
+    return true;
   } finally {
     await releaseWorker();
   }
@@ -2554,7 +2555,16 @@ Deno.serve(async (req: Request) => {
     const token = req.headers.get("x-queue-worker-token") ?? "";
     const verified = await db("rpc/verify_username_queue_worker_token", "POST", { p_token: token }).catch(() => false);
     if (verified !== true) return new Response("Unauthorized", { status: 401 });
-    EdgeRuntime.waitUntil(processNextQueuedUsernameSearch());
+    EdgeRuntime.waitUntil((async () => {
+      const processed = await processNextQueuedUsernameSearch();
+      if (processed) {
+        await fetch(SUPABASE_URL + "/functions/v1/telegram-webhook?queue_worker=1", {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-queue-worker-token": token },
+          body: "{}",
+        }).catch((error) => console.error("Could not start next queued search:", String(error).slice(0, 180)));
+      }
+    })());
     return Response.json({ ok: true, worker: "started" });
   }
   if (req.headers.get("x-telegram-bot-api-secret-token") !== WEBHOOK_SECRET) return new Response("Unauthorized", { status: 401 });

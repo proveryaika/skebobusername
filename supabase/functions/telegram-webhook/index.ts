@@ -1878,7 +1878,9 @@ Deno.serve(async (req: Request) => {
       EdgeRuntime.waitUntil(runBroadcastBatch(update));
       return Response.json({ ok: true, queued: true });
     }
-    await processWeeklyAwardNotifications();
+    await processWeeklyAwardNotifications().catch((error) => {
+      console.error("Weekly award notification sweep failed:", String((error as Error)?.message ?? error).slice(0, 180));
+    });
     if (update.pre_checkout_query) await handlePreCheckout(update.pre_checkout_query);
     else if (update.message) await handleMessage(update.message);
     else if (update.callback_query) await handleCallback(update.callback_query);

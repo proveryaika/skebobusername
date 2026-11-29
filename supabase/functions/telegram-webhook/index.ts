@@ -827,7 +827,13 @@ async function showWeeklyLeaderboard(userId: number, chatId: number) {
   await show(chatId, text, { inline_keyboard: [[{ text: "🔄 Обновить рейтинг", callback_data: "menu:leaderboard" }], ...backMain] });
 }
 async function editScreen(chatId: number, messageId: number, text: string, reply_markup: unknown) {
-  await telegram("editMessageText", { chat_id: chatId, message_id: messageId, text, reply_markup });
+  try {
+    await telegram("editMessageText", { chat_id: chatId, message_id: messageId, text, reply_markup });
+  } catch (error) {
+    // Telegram returns 400 when the requested screen is already identical.
+    if (String(error).includes("message is not modified")) return;
+    throw error;
+  }
 }
 
 async function getPremiumPrice(tier: "classic" | "vip") {
@@ -863,12 +869,6 @@ async function showPremium(userId: number, chatId: number, messageId: number) {
 
 async function showStars(userId: number, chatId: number, messageId: number, tier: "classic" | "vip") {
   const price = await getPremiumPrice(tier);
-  await telegram("setWebhook", {
-    url: SUPABASE_URL + "/functions/v1/telegram-webhook",
-    secret_token: WEBHOOK_SECRET,
-    allowed_updates: ["message", "callback_query", "pre_checkout_query"],
-    drop_pending_updates: false,
-  });
   await editScreen(chatId, messageId,
     "⭐ ОПЛАТА ЗВЁЗДАМИ · " + (tier === "vip" ? "VIP" : "CLASSIC") + "\n━━━━━━━━━━━━━━\n\n" +
     (price.discounted ? "🏷 СКИДКА! Цена действует до " + new Date(price.expiresAt).toLocaleString("ru-RU") + "\n" : "") +

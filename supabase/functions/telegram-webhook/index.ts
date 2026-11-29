@@ -1168,10 +1168,34 @@ async function syncTelegramUsername(user: any) {
   });
 }
 
+async function notifyPendingWeeklyAward(userId: number, chatId: number) {
+  const rows = await db(
+    "weekly_leaderboard?select=period_start,found_count&telegram_id=eq." + userId +
+    "&premium_awarded=eq.true&notification_sent_at=is.null&order=period_start.desc&limit=1"
+  );
+  if (!Array.isArray(rows) || !rows.length) return;
+  const award = rows[0];
+  try {
+    await telegram("sendMessage", {
+      chat_id: chatId,
+      text: "🏆 Вы за эту неделю показали лучший результат в поиске и получаете Premium на 3 дня!\\n\\n👑 Premium уже начислен на ваш аккаунт. Спасибо за активность!",
+      reply_markup: mainKeyboardFor(userId),
+    });
+    await db(
+      "weekly_leaderboard?telegram_id=eq." + userId + "&period_start=eq." + encodeURIComponent(String(award.period_start)),
+      "PATCH",
+      { notification_sent_at: new Date().toISOString() }
+    );
+  } catch (error) {
+    console.error("Could not send weekly leaderboard award notification:", String((error as Error)?.message ?? error).slice(0, 180));
+  }
+}
+
 async function handleMessage(message: any) {
   const userId = message.from.id;
   const chatId = message.chat.id;
   await syncTelegramUsername(message.from);
+  await notifyPendingWeeklyAward(userId, chatId);
   const text = String(message.text ?? "").trim();
   if (message.successful_payment) return await handleSuccessfulStarsPayment(message);
   if (text === "/refreshwebhook") {
@@ -1462,6 +1486,7 @@ async function handleCallback(callback: any) {
   const userId = callback.from.id;
   if (!chatId || !messageId) return;
   await syncTelegramUsername(callback.from);
+  await notifyPendingWeeklyAward(userId, chatId);
   await telegram("answerCallbackQuery", { callback_query_id: callback.id }).catch((error) => {
     console.warn("Could not acknowledge Telegram callback; continuing action:", String((error as Error)?.message ?? error).slice(0, 180));
   });

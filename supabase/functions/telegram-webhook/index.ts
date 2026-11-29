@@ -1940,6 +1940,32 @@ async function handleMessage(message: any) {
         return;
       }
       if (session.payload?.purpose === "rarity") {
+        const username = text.replace(/^https?:\\/\\/t\\.me\\//i, "").replace(/^@/, "").replace(/\\/$/, "").toLowerCase();
+        if (!/^[a-z][a-z0-9_]{4,31}$/.test(username)) {
+          await show(chatId, "❌ Неверный формат. Введи ник длиной 5–32 символа: латинские буквы, цифры и _. Например @username.", {
+            inline_keyboard: [[{ text: "Отмена", callback_data: "menu:search" }], ...backMain],
+          });
+          return;
+        }
+        await clearSession(userId);
+        const rating = calculateUsernameRarity(username);
+        await show(chatId,
+          "💎 РЕЙТИНГ РЕДКОСТИ НИКА\\n━━━━━━━━━━━━━━\\n\\n" +
+          "🔎 @" + username + "\\n" +
+          "⭐ Оценка · " + rating.score + "/100\\n" +
+          "🏷 Категория · " + rating.category + "\\n\\n" +
+          "📊 Почему такая оценка:\\n" + rating.reasons.map((reason: string) => "• " + reason).join("\\n") +
+          "\\n\\nℹ️ " + rating.note,
+          { inline_keyboard: [
+            [{ text: "🔗 Открыть ник", url: "https://t.me/" + username }],
+            [{ text: "💎 Оценить другой ник", callback_data: "rarity:check" }],
+            [{ text: "⬅️ К поиску", callback_data: "menu:search" }],
+            ...backMain,
+          ] });
+      } else {
+        await createTrapFromInput(userId, chatId, text);
+      }
+    }
     else if (session.state === "await_premium_days") {
       const days = Number(text);
       await clearSession(userId);

@@ -766,12 +766,12 @@ async function handleStart(message: any) {
       const count10 = Number(spike.registrations_10m ?? 0);
       const count60 = Number(spike.registrations_1h ?? 0);
       await show(BOT_OWNER_ID,
-        "🚨 ПОДОЗРИТЕЛЬНЫЙ ВСПЛЕСК РЕГИСТРАЦИЙ\\n━━━━━━━━━━━━━━\\n\\n" +
-        "За последние 2 минуты: " + count2 + "\\n" +
-        "За последние 10 минут: " + count10 + "\\n" +
-        "За последний час: " + count60 + "\\n\\n" +
-        "Порог: 8 регистраций за 2 минуты или 20 за 10 минут.\\n" +
-        "Повторное уведомление — не чаще раза в 15 минут.\\n\\n" +
+        "🚨 ПОДОЗРИТЕЛЬНЫЙ ВСПЛЕСК РЕГИСТРАЦИЙ\n━━━━━━━━━━━━━━\n\n" +
+        "За последние 2 минуты: " + count2 + "\n" +
+        "За последние 10 минут: " + count10 + "\n" +
+        "За последний час: " + count60 + "\n\n" +
+        "Порог: 8 регистраций за 2 минуты или 20 за 10 минут.\n" +
+        "Повторное уведомление — не чаще раза в 15 минут.\n\n" +
         "⚠️ Это сигнал подозрительной активности, а не доказательство накрутки. Автоматической блокировки нет.",
         mainKeyboardFor(BOT_OWNER_ID));
     }
@@ -779,7 +779,7 @@ async function handleStart(message: any) {
     console.warn("Registration spike monitor failed:", String((error as Error)?.message ?? error).slice(0, 180));
   }
   await clearSession(user.id);
-  await show(chatId, "🔍 UsernameHunt — главное меню\\n━━━━━━━━━━━━━━\\n\\nВыберите раздел 👇", mainKeyboardFor(user.id));
+  await show(chatId, "🔍 UsernameHunt — главное меню\n━━━━━━━━━━━━━━\n\nВыберите раздел 👇", mainKeyboardFor(user.id));
 }
 
 async function findFreeUsername(candidates: string[]): Promise<string | null> {

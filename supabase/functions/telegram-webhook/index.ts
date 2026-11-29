@@ -805,7 +805,7 @@ async function findFreeUsername(candidates: string[]): Promise<string | null> {
       throw new Error("Подключённый Telegram-аккаунт не совпадает с аккаунтом владельца. Повтори /mtlogin.");
     }
     // Keep requests to the owner's MTProto account deliberately slow to avoid Telegram FLOOD_WAIT.
-    for (const username of candidates.slice(0, 60)) {
+    for (const username of candidates.slice(0, 10)) {
       if (!/^[a-z][a-z0-9_]{4,31}$/.test(username)) continue;
       try {
         const available = await tg.call({ _: "account.checkUsername", username });
@@ -828,21 +828,9 @@ function againSearchCallback(mode: string, digits: boolean): string {
   return "search:again:" + mode + ":" + (digits ? "1" : "0");
 }
 
-async function runSearch(userId: number, chatId: number, mode: string, options: { digits?: boolean; query?: string } = {}) {
+async function executeQueuedSearch(userId: number, chatId: number, mode: string, options: { digits?: boolean; query?: string } = {}) {
   let candidates: string[];
   const searchMode = await getSearchMode(userId);
-  const cooldownSeconds = await getMtprotoFloodCooldown();
-  if (cooldownSeconds > 0) {
-    await clearSession(userId);
-    await show(chatId, "⛔ Telegram временно заблокировал проверки для всех пользователей. Осталось примерно " + Math.ceil(cooldownSeconds / 60) + " мин. Повторный запуск сейчас не поможет — дождись окончания паузы.", { inline_keyboard: [...backMain] });
-    return;
-  }
-  const lock = await db("rpc/acquire_mtproto_check_lock", "POST", {});
-  if (lock !== true && !(Array.isArray(lock) && lock.length > 0)) {
-    await clearSession(userId);
-    await show(chatId, "⏳ Сейчас выполняется поиск у другого пользователя. Чтобы не перегружать общий Telegram-аккаунт, дождись окончания текущей проверки и попробуй снова через минуту. Попытка не списана.", { inline_keyboard: [...backMain] });
-    return;
-  }
   if (mode === "length_5") candidates = searchMode === "readable" && !options.digits
     ? unique(Array.from({ length: 240 }, () => generateReadable(5))) : generateByLength(5, options.digits ?? false, 240);
   else if (mode === "length_6") candidates = searchMode === "readable" && !options.digits
@@ -875,6 +863,9 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
     const rawError = String((error as Error)?.message ?? error);
     const floodWait = rawError.match(/FLOOD_WAIT_(\d+)/i);
     const waitSeconds = floodWait ? Number(floodWait[1]) : 0;
+    if (waitSeconds > 0) {
+      await setMtprotoFloodCooldown(waitSeconds).catch((e) => console.error("Could not persist MTProto cooldown:", String(e)));
+    }
     const userError = waitSeconds > 0
       ? "Telegram временно ограничил проверки. Подожди " + waitSeconds + " сек. (примерно " + Math.ceil(waitSeconds / 60) + " мин.) и только потом повтори поиск. Не нажимай «Повторить» несколько раз подряд."
       : rawError;
@@ -888,7 +879,7 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
     );
     return;
   } finally {
-    await db("rpc/release_mtproto_check_lock", "POST", {}).catch((e) => console.error("MTProto lock release failed:", String(e)));
+    // The queue worker owns the global lock and releases it after this job.
   }
 
   const queryText = options.query ?? (mode === "length_5" || mode === "length_6" ? (options.digits ? "с цифрами" : "только буквы") : mode);
@@ -2461,12 +2452,113 @@ async function handleCallback(callback: any) {
   if (view) await telegram("editMessageText", { chat_id: chatId, message_id: messageId, text: view.text, reply_markup: view.reply_markup });
 }
 
+
+async function runSearch(userId: number, chatId: number, mode: string, options: { digits?: boolean; query?: string } = {}) {
+  await clearSession(userId);
+  try {
+    const inserted = await db("username_search_jobs?select=id", "POST", {
+      telegram_id: userId,
+      chat_id: chatId,
+      mode,
+      options,
+      status: "queued",
+      next_attempt_at: new Date().toISOString(),
+    });
+    const job = Array.isArray(inserted) ? inserted[0] : null;
+    const queued = await db("username_search_jobs?select=id&status=eq.queued&order=created_at.asc,id.asc");
+    const position = Array.isArray(queued) && job
+      ? Math.max(1, queued.findIndex((item: any) => Number(item.id) === Number(job.id)) + 1)
+      : 1;
+    await show(chatId,
+      "📥 ПОИСК ДОБАВЛЕН В ОЧЕРЕДЬ\n━━━━━━━━━━━━━━\n\n" +
+      "⏳ Перед тобой запросов: " + (position - 1) + "\n" +
+      "🔢 Твоя позиция: " + position + "\n\n" +
+      "Поиски выполняются строго по одному. Когда очередь дойдёт до тебя, бот автоматически начнёт проверку и пришлёт результат.",
+      { inline_keyboard: [[{ text: "🔎 В меню поиска", callback_data: "menu:search" }], ...backMain] }
+    );
+  } catch (error) {
+    const message = String((error as Error)?.message ?? error);
+    if (message.includes("username_search_jobs_one_active_per_user") || message.includes("duplicate key")) {
+      await show(chatId, "⏳ У тебя уже есть поиск в очереди. Сначала дождись его завершения — второй запрос пока не добавлял.", { inline_keyboard: [...backMain] });
+      return;
+    }
+    console.error("Could not enqueue username search:", message.slice(0, 220));
+    await show(chatId, "⚠️ Не получилось добавить поиск в очередь. Попробуй ещё раз чуть позже.", { inline_keyboard: [...backMain] });
+  }
+}
+
+async function processNextQueuedUsernameSearch() {
+  const claimed = await db("rpc/claim_next_username_search_job", "POST", {});
+  const job = claimed && typeof claimed === "object" && !Array.isArray(claimed)
+    ? claimed
+    : Array.isArray(claimed) ? claimed[0] : null;
+  if (!job || !job.id) return;
+
+  const releaseWorker = async () => {
+    await db("rpc/release_username_search_worker", "POST", {}).catch((e) => console.error("Queue worker unlock failed:", String(e)));
+  };
+  try {
+    const cooldownSeconds = await getMtprotoFloodCooldown();
+    if (cooldownSeconds > 0) {
+      await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
+        status: "queued",
+        started_at: null,
+        next_attempt_at: new Date(Date.now() + cooldownSeconds * 1000).toISOString(),
+        last_error: "Telegram FLOOD_WAIT cooldown",
+      });
+      return;
+    }
+
+    const lock = await db("rpc/acquire_mtproto_check_lock", "POST", {});
+    if (lock !== true && !(Array.isArray(lock) && lock.length > 0)) {
+      await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
+        status: "queued",
+        started_at: null,
+        next_attempt_at: new Date(Date.now() + 15000).toISOString(),
+        last_error: "MTProto account is busy",
+      });
+      return;
+    }
+
+    try {
+      const options = job.options && typeof job.options === "object" ? job.options : {};
+      await executeQueuedSearch(Number(job.telegram_id), Number(job.chat_id), String(job.mode), options);
+      await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
+        status: "completed",
+        finished_at: new Date().toISOString(),
+        last_error: null,
+      });
+    } catch (error) {
+      const message = String((error as Error)?.message ?? error).slice(0, 500);
+      await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
+        status: "failed",
+        finished_at: new Date().toISOString(),
+        last_error: message,
+      }).catch(() => null);
+      await show(Number(job.chat_id), "⚠️ Не удалось выполнить поиск из очереди. Попробуй отправить запрос ещё раз позже.", { inline_keyboard: [...backMain] }).catch(() => null);
+      console.error("Queued username search failed:", message);
+    } finally {
+      await db("rpc/release_mtproto_check_lock", "POST", {}).catch((e) => console.error("MTProto lock release failed:", String(e)));
+    }
+  } finally {
+    await releaseWorker();
+  }
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method !== "POST") return new Response("ok");
   if (!BOT_TOKEN || !WEBHOOK_SECRET || !SUPABASE_URL || !SERVICE_KEY) return new Response("Function secrets are not configured", { status: 500 });
+  const requestUrl = new URL(req.url);
+  if (requestUrl.searchParams.get("queue_worker") === "1") {
+    const token = req.headers.get("x-queue-worker-token") ?? "";
+    const verified = await db("rpc/verify_username_queue_worker_token", "POST", { p_token: token }).catch(() => false);
+    if (verified !== true) return new Response("Unauthorized", { status: 401 });
+    EdgeRuntime.waitUntil(processNextQueuedUsernameSearch());
+    return Response.json({ ok: true, worker: "started" });
+  }
   if (req.headers.get("x-telegram-bot-api-secret-token") !== WEBHOOK_SECRET) return new Response("Unauthorized", { status: 401 });
 
-  if (new URL(req.url).searchParams.get("setup") === "1") {
+  if (requestUrl.searchParams.get("setup") === "1") {
     const response = await fetch("https://api.telegram.org/bot" + BOT_TOKEN + "/setWebhook", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({

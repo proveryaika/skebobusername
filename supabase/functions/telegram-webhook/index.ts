@@ -888,8 +888,8 @@ async function getPremiumPrice(tier: "classic" | "vip", userId?: number) {
   const rows = await db("premium_discounts?select=stars_per_day,usd_per_day,expires_at&premium_type=eq." + tier + "&expires_at=gt." + encodeURIComponent(new Date().toISOString()) + "&limit=1");
   const row = rows?.[0];
   const base = {
-    stars: row ? Number(row.stars_per_day) : tier === "vip" ? 43 : 25,
-    usd: row ? Number(row.usd_per_day) : tier === "vip" ? 0.595 : 0.35,
+    stars: row ? Number(row.stars_per_day) : tier === "vip" ? 52 : 30,
+    usd: row ? Number(row.usd_per_day) : tier === "vip" ? 0.714 : 0.42,
     expiresAt: row ? String(row.expires_at) : "",
     discounted: Boolean(row),
     personalDiscounted: false,
@@ -935,10 +935,10 @@ async function showPremium(userId: number, chatId: number, messageId: number) {
   const status = active ? "✅ " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + " до " + new Date(until).toLocaleDateString("ru-RU") : "❌ Не активен";
   const classicText = classicPrice.personalDiscounted
     ? "🎁 −10% · " + classicPrice.stars + " ⭐ / " + priceLabel(classicPrice.usd) + " за день"
-    : classicPrice.discounted ? "🏷 СКИДКА · " + classicPrice.stars + " ⭐ / " + priceLabel(classicPrice.usd) + " за день" : "⭐ 25 звёзд / 💵 $0.35 за день";
+    : classicPrice.discounted ? "🏷 СКИДКА · " + classicPrice.stars + " ⭐ / " + priceLabel(classicPrice.usd) + " за день" : "⭐ 30 звёзд / 💵 $0.42 за день";
   const vipText = vipPrice.personalDiscounted
     ? "🎁 −10% · " + vipPrice.stars + " ⭐ / " + priceLabel(vipPrice.usd) + " за день"
-    : vipPrice.discounted ? "🏷 СКИДКА · " + vipPrice.stars + " ⭐ / " + priceLabel(vipPrice.usd) + " за день" : "⭐ 43 звезды / 💵 $0.60 за день";
+    : vipPrice.discounted ? "🏷 СКИДКА · " + vipPrice.stars + " ⭐ / " + priceLabel(vipPrice.usd) + " за день" : "⭐ 52 звезды / 💵 $0.71 за день";
   const personalOfferText = classicPrice.personalDiscounted || vipPrice.personalDiscounted
     ? "🎁 ТВОЯ ПЕРСОНАЛЬНАЯ СКИДКА −10% · до " + new Date(String(classicPrice.personalExpiresAt ?? vipPrice.personalExpiresAt)).toLocaleString("ru-RU") + "\n\n"
     : "";
@@ -1070,8 +1070,8 @@ async function showGift(userId: number, chatId: number, messageId: number) {
     "3️⃣ Отправь её другу — он откроет бота и получит Премиум\n\n" +
     "🎁 Другу не нужно заранее знать бота — просто отправь ему ссылку-подарок после оформления.",
     { inline_keyboard: [
-      [{ text: "3 дня · $1.05", callback_data: "gift:plan:3" }, { text: "7 дней · $2.45", callback_data: "gift:plan:7" }],
-      [{ text: "30 дней · $10.50", callback_data: "gift:plan:30" }],
+      [{ text: "3 дня · $1.26", callback_data: "gift:plan:3" }, { text: "7 дней · $2.94", callback_data: "gift:plan:7" }],
+      [{ text: "30 дней · $12.60", callback_data: "gift:plan:30" }],
       [{ text: "⭐ Оплатить звёздами", callback_data: "gift:stars" }],
       [{ text: "🎁 Мои подарки", callback_data: "gift:list" }],
       [{ text: "⬅️ Назад", callback_data: "menu:premium" }],
@@ -1084,10 +1084,10 @@ async function showGiftStars(chatId: number, messageId: number) {
   await editScreen(chatId, messageId,
     "⭐ ПОДАРОК ЗВЁЗДАМИ\n━━━━━━━━━━━━━━\n\n" +
     "Выбери количество звёзд для подарка.\n" +
-    "25 ⭐ = 1 день Премиума. Подарок будет предназначен другу, а не твоему аккаунту.",
+    "30 ⭐ = 1 день Премиума. Подарок будет предназначен другу, а не твоему аккаунту.",
     { inline_keyboard: [
-      [{ text: "25 ⭐ · 1 день", callback_data: "gift:stars:25" }, { text: "50 ⭐ · 2 дня", callback_data: "gift:stars:50" }],
-      [{ text: "100 ⭐ · 4 дня", callback_data: "gift:stars:100" }],
+      [{ text: "30 ⭐ · 1 день", callback_data: "gift:stars:30" }, { text: "60 ⭐ · 2 дня", callback_data: "gift:stars:60" }],
+      [{ text: "120 ⭐ · 4 дня", callback_data: "gift:stars:120" }],
       [{ text: "⬅️ Назад", callback_data: "premium:gift" }],
       ...backMain,
     ]}
@@ -1578,8 +1578,8 @@ async function handleMessage(message: any) {
         expires_at: expiresAt, updated_by: BOT_OWNER_ID, updated_at: new Date().toISOString(),
       });
       await clearSession(userId);
-      const oldStars = tier === "vip" ? 43 : 25;
-      const oldUsd = tier === "vip" ? 0.60 : 0.35;
+      const oldStars = tier === "vip" ? 52 : 30;
+      const oldUsd = tier === "vip" ? 0.71 : 0.42;
       const durationLabel = duration % 1440 === 0 ? (duration / 1440) + " дн." : duration + " мин.";
       await show(chatId, "✅ СКИДКА УСТАНОВЛЕНА\n\n👑 " + (tier === "vip" ? "Premium VIP" : "Premium Classic") +
         "\n⭐ Цена: " + oldStars + " → " + stars + " Stars/день" +
@@ -1972,19 +1972,19 @@ async function handleCallback(callback: any) {
   if (data.startsWith("crypto:custom:")) {
     const tier = data.endsWith(":vip") ? "vip" : "classic";
     await setSession(userId, "await_premium_days", { kind: "crypto_custom_days", premium_type: tier });
-    await editScreen(chatId, messageId, "✍️ Введи количество дней " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + " числом (от 1 до 365).\n\nVIP — $0.595 за день до округления; Classic — $0.35.", {
+    await editScreen(chatId, messageId, "✍️ Введи количество дней " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + " числом (от 1 до 365).\n\nVIP — $0.714 за день до округления; Classic — $0.42.", {
       inline_keyboard: [[{ text: "⬅️ Назад", callback_data: "premium:crypto:" + tier }], ...backMain],
     });
     return;
   }
   if (data.startsWith("gift:plan:")) {
     const days = Number(data.split(":")[2]);
-    if ([3,7,30].includes(days)) await showPaymentPending(chatId, messageId, "🎁 Подарок выбран", days + " дн. Премиума · $" + (0.35 * days).toFixed(2), "premium:gift");
+    if ([3,7,30].includes(days)) await showPaymentPending(chatId, messageId, "🎁 Подарок выбран", days + " дн. Премиума · $" + (0.42 * days).toFixed(2), "premium:gift");
     return;
   }
   if (data.startsWith("gift:stars:")) {
     const stars = Number(data.split(":")[2]);
-    if ([25,50,100].includes(stars)) await showPaymentPending(chatId, messageId, "🎁 Подарок звёздами выбран", stars + " ⭐ · " + (stars/25) + " дн. Премиума", "gift:stars");
+    if ([30,60,120].includes(stars)) await showPaymentPending(chatId, messageId, "🎁 Подарок звёздами выбран", stars + " ⭐ · " + (stars/30) + " дн. Премиума", "gift:stars");
     return;
   }
   if (data.startsWith("fav:add:")) {

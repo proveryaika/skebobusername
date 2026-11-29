@@ -18,7 +18,7 @@ const BOT_ADMIN_IDS = new Set<number>([BOT_OWNER_ID]);
 function isBotAdmin(userId: number) { return BOT_ADMIN_IDS.has(userId); }
 const baseMainKeyboard = [
   [{ text: "🔍 Поиск", callback_data: "menu:search" }],
-  [{ text: "👤 Профиль", callback_data: "menu:profile" }, { text: "👥 Рефералы", callback_data: "menu:referrals" }],
+  [{ text: "👤 Профиль", callback_data: "menu:profile" }],
   [{ text: "🏆 Рейтинг недели", callback_data: "menu:leaderboard" }],
   [{ text: "👑 Премиум", callback_data: "menu:premium" }, { text: "💬 Поддержка", callback_data: "menu:support" }],
 ];
@@ -604,31 +604,11 @@ async function notifyOwnerPromoAttempt(user: any, code: string, status: string, 
 async function handleStart(message: any) {
   const user = message.from;
   const chatId = message.chat.id;
-  const parts = (message.text ?? "").trim().split(/\s+/);
-  const referralCode = parts.length > 1 ? parts[1] : null;
-  let referredBy: number | null = null;
-  const existingProfile = await db("profiles?select=telegram_id&telegram_id=eq." + user.id + "&limit=1");
-  if ((!Array.isArray(existingProfile) || existingProfile.length === 0) && referralCode) {
-    const found = await db("profiles?select=telegram_id&referral_code=eq." + encodeURIComponent(referralCode));
-    if (Array.isArray(found) && found.length && Number(found[0].telegram_id) !== user.id) referredBy = Number(found[0].telegram_id);
-  }
   await db("profiles?on_conflict=telegram_id", "POST", {
     telegram_id: user.id, telegram_username: user.username ?? null,
     first_name: user.first_name ?? null, last_name: user.last_name ?? null,
-    language_code: user.language_code ?? null, ...(referredBy ? { referred_by: referredBy } : {}),
+    language_code: user.language_code ?? null,
   });
-  if (referredBy) {
-    const reward = await db("rpc/credit_referral_bonus", "POST", {
-      p_referrer_id: referredBy, p_referred_id: user.id,
-    });
-    if (reward?.credited === true) {
-      const bonusText = "🎉 По твоей ссылке пришёл новый пользователь!\nТебе начислено +3 бонусных поисковых запроса. 💎";
-      const premiumText = reward.premium_day === true
-        ? "\n\n👑 Поздравляем! За 5 приглашённых пользователей тебе начислен 1 день Премиума!"
-        : "";
-      await show(referredBy, bonusText + premiumText, mainKeyboardFor(referredBy));
-    }
-  }
   await clearSession(user.id);
   await show(chatId, "🔍 UsernameHunt — главное меню\n━━━━━━━━━━━━━━\n\nВыберите раздел 👇", mainKeyboardFor(user.id));
 }
@@ -768,16 +748,14 @@ async function showPromoMenu(userId: number, chatId: number, messageId?: number)
   else await show(chatId, text, markup);
 }
 async function profileScreen(userId: number, chatId: number) {
-  const [profiles, history, favorites, referrals] = await Promise.all([
-    db("profiles?select=telegram_username,first_name,created_at,premium_until,premium_type,premium_referral_days,referral_code,bonus_searches&telegram_id=eq." + userId + "&limit=1"),
+  const [profiles, history, favorites] = await Promise.all([
+    db("profiles?select=telegram_username,first_name,created_at,premium_until,premium_type,bonus_searches&telegram_id=eq." + userId + "&limit=1"),
     db("search_history?select=mode,query_text,results_count,created_at&telegram_id=eq." + userId + "&order=created_at.desc&limit=500"),
     db("favorites?select=id&telegram_id=eq." + userId),
-    db("referrals?select=id,reward_status&referrer_id=eq." + userId),
   ]);
   const p = profiles?.[0] ?? {};
   const h = Array.isArray(history) ? history : [];
   const favCount = Array.isArray(favorites) ? favorites.length : 0;
-  const refCount = Array.isArray(referrals) ? referrals.length : 0;
   const today = new Date().toISOString().slice(0, 10);
   const todayCount = h.filter((x: any) => String(x.created_at ?? "").slice(0, 10) === today).length;
   const premium = p.premium_until && new Date(p.premium_until).getTime() > Date.now();
@@ -787,12 +765,10 @@ async function profileScreen(userId: number, chatId: number) {
     "Имя: " + name + (p.telegram_username ? " (@" + p.telegram_username + ")" : "") + "\n" +
     "🆔 ID профиля: " + userId + "\n" +
     "Дата регистрации: " + (p.created_at ? new Date(p.created_at).toLocaleDateString("ru-RU") : "—") + "\n\n" +
-    "📊 СТАТИСТИКА\nВсего запросов: " + h.length + "\nСегодня: " + todayCount + " / " + (premium ? (p.premium_type === "vip" ? "∞" : "100") : String(5 + Number(p.bonus_searches ?? 0))) + "\nБонусных запросов: " + Number(p.bonus_searches ?? 0) + "\nБонусных запросов: " + Number(p.bonus_searches ?? 0) + "\nИзбранное: " + favCount + "\nПриглашено друзей: " + refCount + "\n\n" +
-    "👑 Премиум: " + premiumText + "\n" +
-    "🎟 Реферальный код: " + (p.referral_code ?? "—");
+    "📊 СТАТИСТИКА\nВсего запросов: " + h.length + "\nСегодня: " + todayCount + " / " + (premium ? (p.premium_type === "vip" ? "∞" : "100") : String(5 + Number(p.bonus_searches ?? 0))) + "\nБонусных запросов: " + Number(p.bonus_searches ?? 0) + "\nИзбранное: " + favCount + "\n\n" +
+    "👑 Премиум: " + premiumText;
   await show(chatId, text, { inline_keyboard: [
     [{ text: "📜 История поиска", callback_data: "profile:history" }, { text: "⭐ Избранное", callback_data: "profile:favorites" }],
-    [{ text: "👥 Мои рефералы", callback_data: "menu:referrals" }],
     [{ text: "🏆 Рейтинг недели", callback_data: "menu:leaderboard" }],
     [{ text: "🎟 Промокоды", callback_data: "promo:menu" }],
     ...(isBotAdmin(userId) ? [
@@ -907,7 +883,6 @@ async function showPremium(userId: number, chatId: number, messageId: number) {
   await editScreen(chatId, messageId, text, { inline_keyboard: [
     [{ text: "🟦 Premium Classic", callback_data: "premium:tier:classic" }, { text: "💎 Premium VIP", callback_data: "premium:tier:vip" }],
     [{ text: "🎁 Подарить другу", callback_data: "premium:gift" }],
-    [{ text: "🆓 Получить бесплатно", callback_data: "premium:free" }],
     ...backMain,
   ]});
 }
@@ -1023,7 +998,7 @@ async function showGift(userId: number, chatId: number, messageId: number) {
     "1️⃣ Выбери срок и способ оплаты\n" +
     "2️⃣ После оплаты получишь ссылку-подарок\n" +
     "3️⃣ Отправь её другу — он откроет бота и получит Премиум\n\n" +
-    "🎁 Другу не нужно заранее знать бота. Если он новый пользователь, переход по ссылке также засчитается как приглашение.",
+    "🎁 Другу не нужно заранее знать бота — просто отправь ему ссылку-подарок после оформления.",
     { inline_keyboard: [
       [{ text: "3 дня · $1.05", callback_data: "gift:plan:3" }, { text: "7 дней · $2.45", callback_data: "gift:plan:7" }],
       [{ text: "30 дней · $10.50", callback_data: "gift:plan:30" }],
@@ -1167,42 +1142,6 @@ async function checkGramPayment(userId: number, paymentId: string, chatId: numbe
     await show(chatId, "⚠️ Не удалось начислить Premium автоматически. Не отправляй повторный платёж — обратись в поддержку.", mainKeyboardFor(userId));
   }
 }
-
-async function showReferrals(userId: number, chatId: number) {
-  const [profiles, referrals] = await Promise.all([
-    db("profiles?select=referral_code,premium_referral_days,premium_until&telegram_id=eq." + userId + "&limit=1"),
-    db("referrals?select=referred_id,reward_status,created_at&referrer_id=eq." + userId + "&order=created_at.asc&limit=1000"),
-  ]);
-  const p = profiles?.[0] ?? {};
-  const code = p.referral_code;
-  const link = code ? "https://t.me/usernamehunt1_bot?start=" + code : "Ссылка появится после /start";
-  const list = Array.isArray(referrals) ? referrals : [];
-  const invited = list.filter((x: any) => x.reward_status === "credited").length;
-  const earnedDays = Number(p.premium_referral_days ?? 0);
-  const progress = invited % 5;
-  const left = progress === 0 ? 5 : 5 - progress;
-  const premiumUntil = p.premium_until && new Date(p.premium_until).getTime() > Date.now()
-    ? "\nТекущий Премиум действует до: " + new Date(p.premium_until).toLocaleDateString("ru-RU")
-    : "";
-  await show(chatId,
-    "🎁 ПОЛУЧИТЬ ПРЕМИУМ БЕСПЛАТНО\n━━━━━━━━━━━━━━\n\n" +
-    "Твоя реферальная ссылка:\n" + link +
-    "\n\n👥 Приглашено друзей: " + invited +
-    "\n👑 Дней Премиума получено: " + earnedDays +
-    "\n\n🎯 Пригласи ещё " + left + " человек" + (left === 1 ? "а" : "") + " — получишь 1 день Премиума!" +
-    "\nПрогресс: " + progress + "/5" +
-    "\n\n💎 Дополнительно за каждого нового приглашённого — +3 поисковых запроса." +
-    premiumUntil,
-    {
-      inline_keyboard: [
-        [{ text: "📋 Скопировать ссылку", callback_data: "ref:copy" }],
-        [{ text: "⬅️ Назад к Премиуму", callback_data: "menu:premium" }],
-        ...backMain,
-      ],
-    }
-  );
-}
-
 
 async function showTrapMenu(chatId: number, messageId?: number) {
   const text = "🎯 Ловушка для юзернейма\n━━━━━━━━━━━━━━\n\n💡 Нашёл занятый ник, который хочешь отслеживать?\nПоставь ловушку — бот сохранит его и будет проверять доступность.\n\n⏳ До 3 активных ловушек · срок 7 дней\n\n👇 Выбери действие";
@@ -1881,7 +1820,6 @@ async function handleCallback(callback: any) {
   if (data.startsWith("premium:stars:")) { await showStars(userId, chatId, messageId, data.endsWith(":vip") ? "vip" : "classic"); return; }
   if (data.startsWith("premium:crypto:")) { await showCrypto(userId, chatId, messageId, data.endsWith(":vip") ? "vip" : "classic"); return; }
   if (data === "premium:gift") { await showGift(userId, chatId, messageId); return; }
-  if (data === "premium:free") { await showReferrals(userId, chatId); return; }
   if (data === "gift:stars") { await showGiftStars(chatId, messageId); return; }
   if (data === "gift:list") { await showMyGifts(chatId, messageId); return; }
   if (data.startsWith("stars:plan:")) {
@@ -1939,16 +1877,6 @@ async function handleCallback(callback: any) {
     await showFavorites(userId, chatId);
     return;
   }
-  if (data === "ref:copy") {
-    const rows = await db("profiles?select=referral_code&telegram_id=eq." + userId + "&limit=1");
-    const code = rows?.[0]?.referral_code;
-    const link = code ? "https://t.me/usernamehunt1_bot?start=" + code : "Ссылка пока недоступна";
-    await show(chatId, "Твоя реферальная ссылка:\n" + link, {
-      inline_keyboard: code ? [[{ text: "Открыть бота", url: link }], ...backMain] : backMain,
-    });
-    return;
-  }
-
   let view: { text: string; reply_markup: unknown } | null = null;
   switch (data) {
     case "menu:home":
@@ -2003,8 +1931,6 @@ async function handleCallback(callback: any) {
       await showHistory(userId, chatId); return;
     case "profile:favorites":
       await showFavorites(userId, chatId); return;
-    case "menu:referrals":
-      await showReferrals(userId, chatId); return;
     case "menu:settings":
       await showSearchSettings(userId, chatId, messageId); return;
     case "settings:mode:readable":

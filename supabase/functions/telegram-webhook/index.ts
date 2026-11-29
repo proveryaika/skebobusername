@@ -658,7 +658,7 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
   } catch (error) {
     await clearSession(userId);
     const rawError = String((error as Error)?.message ?? error);
-    const floodWait = rawError.match(/FLOOD_WAIT_(\\d+)/i);
+    const floodWait = rawError.match(/FLOOD_WAIT_(\d+)/i);
     const waitSeconds = floodWait ? Number(floodWait[1]) : 0;
     const userError = waitSeconds > 0
       ? "Telegram временно ограничил проверки. Подожди " + waitSeconds + " сек. (примерно " + Math.ceil(waitSeconds / 60) + " мин.) и только потом повтори поиск. Не нажимай «Повторить» несколько раз подряд."
@@ -667,8 +667,8 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
       "⚠️ ПРОВЕРКА TELEGRAM НЕ УДАЛАСЬ\n\n" +
       userError +
       (waitSeconds > 0
-        ? "\\n\\nМы снизили скорость проверок, чтобы реже получать такие ограничения."
-        : "\\n\\nПубличная проверка не гарантирует доступность имени. Попробуй позже."),
+        ? "\n\nМы снизили скорость проверок, чтобы реже получать такие ограничения."
+        : "\n\nПубличная проверка не гарантирует доступность имени. Попробуй позже."),
       { inline_keyboard: [[{ text: "🔄 Повторить", callback_data: againSearchCallback(mode, options.digits ?? false) }], ...backMain] }
     );
     return;

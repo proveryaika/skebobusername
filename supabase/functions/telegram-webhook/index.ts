@@ -828,7 +828,7 @@ function againSearchCallback(mode: string, digits: boolean): string {
   return "search:again:" + mode + ":" + (digits ? "1" : "0");
 }
 
-async function executeQueuedSearch(userId: number, chatId: number, mode: string, options: { digits?: boolean; query?: string } = {}) {
+async function executeQueuedSearch(userId: number, chatId: number, mode: string, options: { digits?: boolean; query?: string } = {}, jobId?: number, savedQuota?: any) {
   let candidates: string[];
   const searchMode = await getSearchMode(userId);
   if (mode === "length_5") candidates = searchMode === "readable" && !options.digits
@@ -840,9 +840,12 @@ async function executeQueuedSearch(userId: number, chatId: number, mode: string,
   else candidates = searchMode === "readable"
     ? unique(Array.from({ length: 60 }, () => generateReadable(6))) : generateTrap(240);
 
-  let quota = await db("rpc/consume_daily_search", "POST", {
+  let quota = savedQuota ?? await db("rpc/consume_daily_search", "POST", {
     p_telegram_id: userId, p_mode: mode, p_include_digits: options.digits ?? null,
   });
+  if (jobId && !savedQuota) {
+    await db("username_search_jobs?id=eq." + encodeURIComponent(String(jobId)), "PATCH", { quota_data: quota });
+  }
   if (!quota?.allowed) {
     await clearSession(userId);
     await show(chatId, "⛔ Дневной лимит исчерпан.\n\n" + (quota?.premium_type === "classic" ? "Premium Classic: 100 запросов в сутки." : "Бесплатно доступно 5 поисковых запросов в сутки.") + " Завтра лимит обновится.", {
@@ -865,16 +868,13 @@ async function executeQueuedSearch(userId: number, chatId: number, mode: string,
     const waitSeconds = floodWait ? Number(floodWait[1]) : 0;
     if (waitSeconds > 0) {
       await setMtprotoFloodCooldown(waitSeconds).catch((e) => console.error("Could not persist MTProto cooldown:", String(e)));
+      // Keep this job in the persistent FIFO queue. Its quota result is saved,
+      // so retrying after Telegram's cooldown will not charge the user twice.
+      throw new Error("QUEUE_FLOOD_WAIT_" + waitSeconds);
     }
-    const userError = waitSeconds > 0
-      ? "Telegram временно ограничил проверки. Подожди " + waitSeconds + " сек. (примерно " + Math.ceil(waitSeconds / 60) + " мин.) и только потом повтори поиск. Не нажимай «Повторить» несколько раз подряд."
-      : rawError;
     await show(chatId,
-      "⚠️ ПРОВЕРКА TELEGRAM НЕ УДАЛАСЬ\n\n" +
-      userError +
-      (waitSeconds > 0
-        ? "\n\nМы снизили скорость проверок, чтобы реже получать такие ограничения."
-        : "\n\nПубличная проверка не гарантирует доступность имени. Попробуй позже."),
+      "⚠️ ПРОВЕРКА TELEGRAM НЕ УДАЛАСЬ\n\n" + rawError +
+      "\n\nЗапрос не потерян. Если ошибка временная, попробуй позже.",
       { inline_keyboard: [[{ text: "🔄 Повторить", callback_data: againSearchCallback(mode, options.digits ?? false) }], ...backMain] }
     );
     return;
@@ -2523,7 +2523,7 @@ async function processNextQueuedUsernameSearch(): Promise<boolean> {
 
     try {
       const options = job.options && typeof job.options === "object" ? job.options : {};
-      await executeQueuedSearch(Number(job.telegram_id), Number(job.chat_id), String(job.mode), options);
+      await executeQueuedSearch(Number(job.telegram_id), Number(job.chat_id), String(job.mode), options, Number(job.id), job.quota_data ?? null);
       await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
         status: "completed",
         finished_at: new Date().toISOString(),
@@ -2531,6 +2531,23 @@ async function processNextQueuedUsernameSearch(): Promise<boolean> {
       });
     } catch (error) {
       const message = String((error as Error)?.message ?? error).slice(0, 500);
+      const floodWait = message.match(/QUEUE_FLOOD_WAIT_(\\d+)/i);
+      const waitSeconds = floodWait ? Number(floodWait[1]) : 0;
+      if (waitSeconds > 0) {
+        await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
+          status: "queued",
+          started_at: null,
+          next_attempt_at: new Date(Date.now() + waitSeconds * 1000).toISOString(),
+          last_error: "Telegram FLOOD_WAIT_" + waitSeconds,
+        });
+        await show(Number(job.chat_id),
+          "⏳ Telegram временно поставил проверки на паузу примерно на " + Math.ceil(waitSeconds / 60) +
+          " мин. Твой запрос сохранён на прежнем месте в очереди. Ничего нажимать не нужно — когда пауза закончится, бот автоматически продолжит именно твой поиск.",
+          { inline_keyboard: [...backMain] }
+        ).catch(() => null);
+        console.warn("Queued search paused by Telegram FloodWait", { jobId: job.id, waitSeconds });
+        return false;
+      }
       await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
         status: "failed",
         finished_at: new Date().toISOString(),

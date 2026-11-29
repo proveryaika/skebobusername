@@ -767,7 +767,7 @@ async function showWeeklyLeaderboard(userId: number, chatId: number) {
   const medals = ["🥇", "🥈", "🥉"];
   const lines = leaders.map((entry: any, index: number) =>
     (medals[index] ?? (String(index + 1) + ".")) + " " +
-    (isBotAdmin(Number(entry.telegram_id)) ? "🔵✓ " : "") +
+    "" +
     String(entry.name ?? "Пользователь") +
     (entry.username ? " (@" + entry.username + ")" : "") +
     " — " + Number(entry.found_count ?? 0) + " найдено" +
@@ -1335,7 +1335,15 @@ async function handleMessage(message: any) {
       if (!Number.isSafeInteger(targetId) || targetId <= 0) throw new Error("Сессия выдачи Premium повреждена. Начни заново.");
       const until = await grantPremiumMinutes(targetId, minutes);
       await clearSession(userId);
-      await show(chatId, "✅ Premium выдан!\n\n🆔 ID профиля · " + targetId + "\n⏱ Добавлено · " + minutes + " мин.\n👑 Действует до · " + new Date(until).toLocaleString("ru-RU"), {
+      const durationLabel = minutes >= 1440 && minutes % 1440 === 0
+        ? (minutes / 1440) + " дн."
+        : minutes >= 60 && minutes % 60 === 0
+          ? (minutes / 60) + " ч."
+          : minutes + " мин.";
+      await show(targetId, "👑 Владелец бота выдал вам премиум на " + durationLabel + "!\n\n📅 Действует до: " + new Date(until).toLocaleString("ru-RU"), mainKeyboardFor(targetId)).catch((error) => {
+        console.error("Could not notify user about owner-granted Premium:", String((error as Error)?.message ?? error).slice(0, 180));
+      });
+      await show(chatId, "✅ Premium выдан!\n\n🆔 ID профиля · " + targetId + "\n⏱ Добавлено · " + durationLabel + "\n👑 Действует до · " + new Date(until).toLocaleString("ru-RU"), {
         inline_keyboard: [[{ text: "Выдать ещё", callback_data: "admin:premium" }], ...backMain],
       });
       return;

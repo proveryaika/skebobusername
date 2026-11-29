@@ -946,6 +946,7 @@ async function profileScreen(userId: number, chatId: number) {
     "📊 СТАТИСТИКА\nВсего запросов: " + h.length + "\nСегодня: " + todayCount + " / " + (premium ? (p.premium_type === "vip" ? "∞" : "100") : String(5 + Number(p.bonus_searches ?? 0))) + "\nБонусных запросов: " + Number(p.bonus_searches ?? 0) + "\nИзбранное: " + favCount + "\n\n" +
     "👑 Премиум: " + premiumText;
   await show(chatId, text, { inline_keyboard: [
+    ...(isBotAdmin(userId) ? [[{ text: "👥 Все пользователи бота", callback_data: "admin:users:0" }]] : []),
     [{ text: "📜 История поиска", callback_data: "profile:history" }, { text: "⭐ Избранное", callback_data: "profile:favorites" }],
     [{ text: "🏆 Рейтинг недели", callback_data: "menu:leaderboard" }],
     [{ text: "🎟 Промокоды", callback_data: "promo:menu" }],
@@ -988,20 +989,33 @@ async function showAdminUsers(userId: number, chatId: number, page = 0) {
   const result = await db("rpc/admin_list_bot_users", "POST", { p_limit: pageSize, p_offset: offset });
   const users = Array.isArray(result?.users) ? result.users : [];
   const total = Number(result?.total_users ?? 0);
-  const lines = users.map((u: any) =>
-    String(u.display_name ?? "Пользователь") + " — " +
-    (u.premium_active ? "активна" : "неактивна") + " — " +
-    Number(u.requests ?? 0)
-  );
+  const lines = users.map((u: any, i: number) => {
+    const name = [u.first_name, u.last_name].filter(Boolean).join(" ").trim() ||
+      (u.telegram_username ? "@" + u.telegram_username : "Пользователь");
+    const username = u.telegram_username ? " · @" + u.telegram_username : "";
+    const registered = u.created_at
+      ? new Date(u.created_at).toLocaleString("ru-RU", { timeZone: "Europe/Moscow" })
+      : "дата неизвестна";
+    const premium = u.premium_active
+      ? (u.premium_type === "vip" ? "VIP" : "Classic")
+      : "нет";
+    return (offset + i + 1) + ". " + name + username +
+      "\\n🆔 ID: " + u.telegram_id +
+      "\\n🗓 Регистрация: " + registered +
+      "\\n🔍 Поисков: " + Number(u.requests ?? 0) + " · Premium: " + premium;
+  });
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const buttons: any[] = [];
   if (page > 0) buttons.push({ text: "⬅️ Назад", callback_data: "admin:users:" + (page - 1) });
   if (page + 1 < pages) buttons.push({ text: "Вперёд ➡️", callback_data: "admin:users:" + (page + 1) });
+  const recent10m = Number(result?.new_10m ?? 0);
+  const recent1h = Number(result?.new_1h ?? 0);
   await show(chatId,
-    "👥 ПОЛЬЗОВАТЕЛИ\\n━━━━━━━━━━━━━━\\n\\nВсего пользователей: " + total +
-    "\\n\\n" + (lines.length ? lines.join("\\n") : "Пользователей пока нет.") +
-    "\\n\\nСтатус подписки · количество запросов\\nСтраница " + (page + 1) + " из " + pages,
-    { inline_keyboard: [...(buttons.length ? [buttons] : []), [{ text: "🔄 Обновить", callback_data: "admin:users:" + page }], ...backMain] }
+    "👥 ВСЕ ПОЛЬЗОВАТЕЛИ БОТА\\n━━━━━━━━━━━━━━\\n\\nВсего: " + total +
+    " · За 10 минут: " + recent10m + " · За час: " + recent1h +
+    "\\n\\n" + (lines.length ? lines.join("\\n\\n") : "Пользователей пока нет.") +
+    "\\n\\nНовые регистрации сверху · время МСК\\nСтраница " + (page + 1) + " из " + pages,
+    { inline_keyboard: [...(buttons.length ? [buttons] : []), [{ text: "🔄 Обновить", callback_data: "admin:users:" + page }], [{ text: "⬅️ В профиль", callback_data: "menu:profile" }], ...backMain] }
   );
 }
 

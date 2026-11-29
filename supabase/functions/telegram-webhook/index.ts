@@ -1671,7 +1671,7 @@ async function handleCallback(callback: any) {
   }
   if (data === "admin:discount") {
     if (userId !== BOT_OWNER_ID) return;
-    await editScreen(chatId, messageId, "🏷 СКИДКА НА PREMIUM\n\nВыбери тариф, на который установить скидку:", { inline_keyboard: [
+    await show(chatId, "🏷 СКИДКА НА PREMIUM\n\nВыбери тариф, на который установить скидку:", { inline_keyboard: [
       [{ text: "🟦 Premium Classic", callback_data: "admin:discount:tier:classic" }],
       [{ text: "💎 Premium VIP", callback_data: "admin:discount:tier:vip" }],
       [{ text: "Отмена", callback_data: "admin:cancel" }], ...backMain,
@@ -1682,7 +1682,7 @@ async function handleCallback(callback: any) {
     if (userId !== BOT_OWNER_ID) return;
     const tier = data.endsWith(":vip") ? "vip" : "classic";
     await setSession(userId, "await_admin_discount_unit", { premium_type: tier });
-    await editScreen(chatId, messageId, "⏳ На какой срок включить скидку для " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + "?", { inline_keyboard: [
+    await show(chatId, "⏳ На какой срок включить скидку для " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + "?", { inline_keyboard: [
       [{ text: "📅 В днях", callback_data: "admin:discount:unit:days" }, { text: "⏱ В минутах", callback_data: "admin:discount:unit:minutes" }],
       [{ text: "Отмена", callback_data: "admin:discount:cancel" }], ...backMain,
     ]});
@@ -1694,13 +1694,13 @@ async function handleCallback(callback: any) {
     if (session?.state !== "await_admin_discount_unit") return;
     const unit = data.endsWith(":days") ? "days" : "minutes";
     await setSession(userId, "await_admin_discount_duration", { ...session.payload, unit });
-    await editScreen(chatId, messageId, unit === "days" ? "📅 Сколько дней действует скидка? (1–365)" : "⏱ Сколько минут действует скидка? (1–525600)", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:discount:cancel" }], ...backMain] });
+    await show(chatId, unit === "days" ? "📅 Сколько дней действует скидка? (1–365)" : "⏱ Сколько минут действует скидка? (1–525600)", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:discount:cancel" }], ...backMain] });
     return;
   }
   if (data === "admin:discount:cancel") {
     if (userId !== BOT_OWNER_ID) return;
     await clearSession(userId);
-    await editScreen(chatId, messageId, "Настройка скидки отменена.", { inline_keyboard: [[{ text: "🏷 Скидка на Premium", callback_data: "admin:discount" }], ...backMain] });
+    await show(chatId, "Настройка скидки отменена.", { inline_keyboard: [[{ text: "🏷 Скидка на Premium", callback_data: "admin:discount" }], ...backMain] });
     return;
   }
   if (data === "admin:promo:create") {

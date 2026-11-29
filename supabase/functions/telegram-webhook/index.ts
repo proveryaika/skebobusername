@@ -876,20 +876,21 @@ async function generateSearchCandidates(userId: number, mode: string, options: {
     ? unique(Array.from({ length: 60 }, () => generateReadable(6))) : generateTrap(240);
 }
 
-async function sendPublicUsernameFallback(job: any): Promise<string> {
-  const candidates = (await generateSearchCandidates(
+async function sendPublicUsernameFallback(job: any): Promise<{ message: string; candidates: string[] }> {
+  const candidates = await generateSearchCandidates(
     Number(job.telegram_id),
     String(job.mode),
     job.options && typeof job.options === "object" ? job.options : {},
-  )).slice(0, 15);
-  if (!candidates.length) return "🧪 Дополнительный публичный источник не получил вариантов для проверки.";
+  );
+  if (!candidates.length) return { message: "🧪 Дополнительный публичный источник не получил вариантов для проверки.", candidates: [] };
+  const publicCandidates = candidates.slice(0, 15);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20000);
   try {
     const response = await fetch("https://tg-username-api.vercel.app/api/v1/check/bulk", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ usernames: candidates }),
+      body: JSON.stringify({ usernames: publicCandidates }),
       signal: controller.signal,
     });
     if (!response.ok) throw new Error("public username API HTTP " + response.status);
@@ -897,7 +898,7 @@ async function sendPublicUsernameFallback(job: any): Promise<string> {
     if (data?.success !== true || !Array.isArray(data?.results)) {
       throw new Error("public username API returned an unexpected response");
     }
-    const candidateSet = new Set(candidates);
+    const candidateSet = new Set(publicCandidates);
     const potential = data.results
       .filter((item: any) => item?.success === true &&
         candidateSet.has(String(item.username ?? "").toLowerCase()) &&
@@ -905,20 +906,45 @@ async function sendPublicUsernameFallback(job: any): Promise<string> {
       .map((item: any) => String(item.username).toLowerCase())
       .filter((username: string, index: number, list: string[]) => list.indexOf(username) === index)
       .slice(0, 3);
+    const orderedCandidates = unique([...potential, ...candidates.filter((username) => !potential.includes(username))]);
     if (!potential.length) {
-      return "🧪 ДОПОЛНИТЕЛЬНАЯ ПРОВЕРКА
-━━━━━━━━━━━━━━\n\nПубличный источник Telegram + Fragment не подтвердил свободных вариантов среди первых 15 кандидатов. Это не означает, что свободных имён нет.\n\nОфициальный поиск через Telegram сохранён в очереди и продолжится после окончания ограничения.";
+      return {
+        message: [
+          "🧪 ДОПОЛНИТЕЛЬНАЯ ПРОВЕРКА",
+          "━━━━━━━━━━━━━━",
+          "",
+          "Публичный источник Telegram + Fragment не подтвердил свободных вариантов среди первых 15 кандидатов. Это не означает, что свободных имён нет.",
+          "",
+          "Официальный поиск через Telegram сохранён в очереди и продолжится после окончания ограничения.",
+        ].join("\n"),
+        candidates: orderedCandidates,
+      };
     }
-    return "🧪 ПРЕДВАРИТЕЛЬНЫЕ КАНДИДАТЫ\n━━━━━━━━━━━━━━\n\nПубличная проверка Telegram + Fragment не обнаружила публичный профиль или collectible для этих вариантов:\n\n" +
-      potential.map((username: string) => "🟡 @" + username).join("\n") +
-      "\n\n⚠️ Это предварительный сигнал, а не подтверждение свободного имени. Не устанавливай его как гарантированно свободное: состояние может быть скрытым, зарезервированным или уже измениться.\n\nОфициальная проверка твоего поиска остаётся в очереди и выполнится после паузы Telegram.";
+    return {
+      message: [
+        "🧪 ПРЕДВАРИТЕЛЬНЫЕ КАНДИДАТЫ",
+        "━━━━━━━━━━━━━━",
+        "",
+        "Публичная проверка Telegram + Fragment не обнаружила публичный профиль или collectible для этих вариантов:",
+        "",
+        ...potential.map((username: string) => "🟡 @" + username),
+        "",
+        "⚠️ Это предварительный сигнал, а не подтверждение свободного имени. Не устанавливай его как гарантированно свободное: состояние может быть скрытым, зарезервированным или уже измениться.",
+        "",
+        "Официальная проверка твоего поиска остаётся в очереди и выполнится после паузы Telegram.",
+      ].join("\n"),
+      candidates: orderedCandidates,
+    };
   } finally {
     clearTimeout(timeout);
   }
 }
 
-async function executeQueuedSearch(userId: number, chatId: number, mode: string, options: { digits?: boolean; query?: string } = {}, jobId?: number, savedQuota?: any) {
-  const candidates = await generateSearchCandidates(userId, mode, options);
+async function executeQueuedSearch(userId: number, chatId: number, mode: string, options: { digits?: boolean; query?: string; public_fallback_candidates?: string[] } = {}, jobId?: number, savedQuota?: any) {
+  const savedCandidates = Array.isArray(options.public_fallback_candidates)
+    ? unique(options.public_fallback_candidates.filter((username) => /^[a-z][a-z0-9_]{4,31}$/.test(username)))
+    : [];
+  const candidates = savedCandidates.length ? savedCandidates : await generateSearchCandidates(userId, mode, options);
 
   let quota = savedQuota ?? await db("rpc/consume_daily_search", "POST", {
     p_telegram_id: userId, p_mode: mode, p_include_digits: options.digits ?? null,
@@ -2587,12 +2613,17 @@ async function processNextQueuedUsernameSearch(): Promise<boolean> {
       let lastError = String(job.last_error ?? "");
       if (!lastError.startsWith("PUBLIC_FALLBACK_DONE")) {
         try {
-          const publicMessage = await sendPublicUsernameFallback(job);
-          await show(Number(job.chat_id), publicMessage, { inline_keyboard: [
-            ...((publicMessage.includes("🟡 @") ? publicMessage.split("\n").filter((line: string) => line.startsWith("🟡 @")).map((line: string) => [{ text: line.replace("🟡 @", "@"), url: "https://t.me/" + line.replace("🟡 @", "") }]) : [])),
+          const publicResult = await sendPublicUsernameFallback(job);
+          await show(Number(job.chat_id), publicResult.message, { inline_keyboard: [
+            ...((publicResult.message.includes("🟡 @") ? publicResult.message.split("\n").filter((line: string) => line.startsWith("🟡 @")).map((line: string) => [{ text: line.replace("🟡 @", "@"), url: "https://t.me/" + line.replace("🟡 @", "") }]) : [])),
             [{ text: "🔎 В меню поиска", callback_data: "menu:search" }],
             ...backMain,
           ] }).catch(() => null);
+          if (publicResult.candidates.length) {
+            await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
+              options: { ...(job.options && typeof job.options === "object" ? job.options : {}), public_fallback_candidates: publicResult.candidates },
+            });
+          }
           lastError = "PUBLIC_FALLBACK_DONE";
         } catch (error) {
           lastError = "PUBLIC_FALLBACK_DONE: " + String((error as Error)?.message ?? error).slice(0, 180);

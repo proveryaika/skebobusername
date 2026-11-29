@@ -322,6 +322,38 @@ async function show(chatId: number, text: string, reply_markup: unknown) {
   return await telegram("sendMessage", { chat_id: chatId, text, reply_markup });
 }
 
+async function processWeeklyAwardNotifications() {
+  const helsinkiDate = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Helsinki", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(new Date());
+  const [year, month, day] = helsinkiDate.split("-").map(Number);
+  const localDate = new Date(Date.UTC(year, month - 1, day));
+  const weekday = localDate.getUTCDay();
+  localDate.setUTCDate(localDate.getUTCDate() - ((weekday + 6) % 7));
+  const monday = localDate.toISOString().slice(0, 10);
+  const rows = await db(
+    "weekly_leaderboard?select=period_start,telegram_id,premium_awarded,awarded_duration_seconds&notification_sent_at=is.null&period_start=gte." + monday + "&order=period_start.asc&limit=50"
+  );
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const targetId = Number(row.telegram_id);
+    if (!Number.isSafeInteger(targetId) || targetId <= 0) continue;
+    const message = row.premium_awarded === true
+      ? "🏆 ПОЗДРАВЛЯЕМ!\n━━━━━━━━━━━━━━\n\nТы занял 1-е место в рейтинге недели!\n\n👑 Тебе начислен Premium Classic на 1 день. Если Classic уже был активен, его срок продлён. Спасибо за активность!"
+      : "💎 РЕЗУЛЬТАТ РЕЙТИНГА\n━━━━━━━━━━━━━━\n\nТы показал лучший результат недели, но у тебя активен Premium VIP. VIP не получает дополнительную награду Premium Classic.\n\n🎁 Награда передана следующему участнику без активного VIP. Спасибо за участие!";
+    try {
+      await show(targetId, message, mainKeyboardFor(targetId));
+      await db(
+        "weekly_leaderboard?period_start=eq." + encodeURIComponent(String(row.period_start)) +
+        "&telegram_id=eq." + targetId + "&notification_sent_at=is.null",
+        "PATCH",
+        { notification_sent_at: new Date().toISOString() }
+      );
+    } catch (error) {
+      console.error("Weekly award notification failed", targetId, String((error as Error)?.message ?? error).slice(0, 160));
+    }
+  }
+}
+
 async function copyBroadcastMessage(chatId: number, sourceChatId: number, sourceMessageId: number): Promise<boolean> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const response = await fetch("https://api.telegram.org/bot" + BOT_TOKEN + "/copyMessage", {
@@ -729,32 +761,26 @@ async function showHistory(userId: number, chatId: number) {
 }
 
 async function showFavorites(userId: number, chatId: number) {
-  const rows = await db("favorites?select=username,created_at&telegram_id=eq." + userId + "&order=created_at.desc&limit=20");
-  const list = Array.isArray(rows) ? rows : [];
-  const buttons = list.map((x: any) => [
-    { text: "@" + x.username, url: "https://t.me/" + x.username },
-    { text: "✖ Удалить", callback_data: "fav:remove:" + x.username },
-  ]);
-  await show(chatId, "⭐ ИЗБРАННОЕ\n━━━━━━━━━━━━━━\n\n" + (list.length ? "Сохранённые юзернеймы (" + list.length + "):" : "Пока ничего не сохранено. Добавляй ники кнопкой «⭐ В избранное» после успешного поиска."), {
-    inline_keyboard: [...buttons, [{ text: "⬅️ В профиль", callback_data: "menu:profile" }], ...backMain],
-  });
-}
-
-async function showAdminUsers(userId: number, chatId: number, page = 0) {
-  if (userId !== BOT_OWNER_ID) return;
-  const pageSize = 10;
-  const offset = Math.max(0, page) * pageSize;
-  const result = await db("rpc/admin_list_bot_users", "POST", { p_limit: pageSize, p_offset: offset });
-  const users = Array.isArray(result?.users) ? result.users : [];
-  const total = Number(result?.total_users ?? 0);
-  const lines = users.map((u: any) =>
-    String(u.display_name ?? "Пользователь") + " — " +
-    (u.premium_active ? "активна" : "неактивна") + " — " +
-    Number(u.requests ?? 0)
+  const rows = await db("favorites?select=username,created_at&telegram_iasync function showWeeklyLeaderboard(userId: number, chatId: number) {
+  const result = await db("rpc/get_weekly_leaderboard", "POST", {});
+  const leaders = Array.isArray(result?.leaders) ? result.leaders : [];
+  const medals = ["🥇", "🥈", "🥉"];
+  const lines = leaders.map((entry: any, index: number) =>
+    (medals[index] ?? (String(index + 1) + ".")) + " " +
+    String(entry.name ?? "Пользователь") +
+    (entry.username ? " (@" + entry.username + ")" : "") +
+    (entry.is_vip === true ? " 🔴 VIP" : "") +
+    " — " + Number(entry.found_count ?? 0) + " найдено" +
+    (Number(entry.telegram_id) === userId ? "  ← ты" : "")
   );
-  const pages = Math.max(1, Math.ceil(total / pageSize));
-  const buttons: any[] = [];
-  if (page > 0) buttons.push({ text: "⬅️ Назад", callback_data: "admin:users:" + (page - 1) });
+  const myPlace = leaders.findIndex((entry: any) => Number(entry.telegram_id) === userId);
+  const text = "🏆 РЕЙТИНГ НЕДЕЛИ\n━━━━━━━━━━━━━━\n\n" +
+    (lines.length ? lines.join("\n") : "На этой неделе пока нет подтверждённых находок.") +
+    "\n\n🎁 За 1-е место — 1 день Premium Classic. Если лидер уже использует VIP, награда переходит следующему участнику без активного VIP." +
+    "\n🕛 Новый сезон начинается каждый понедельник в 00:00 по Хельсинки." +
+    (myPlace < 0 ? "\n\nТебя пока нет в топ-10. Продолжай искать!" : "");
+  await show(chatId, text, { inline_keyboard: [[{ text: "🔄 Обновить рейтинг", callback_data: "menu:leaderboard" }], ...backMain] });
+} if (page > 0) buttons.push({ text: "⬅️ Назад", callback_data: "admin:users:" + (page - 1) });
   if (page + 1 < pages) buttons.push({ text: "Вперёд ➡️", callback_data: "admin:users:" + (page + 1) });
   await show(chatId,
     "👥 ПОЛЬЗОВАТЕЛИ\\n━━━━━━━━━━━━━━\\n\\nВсего пользователей: " + total +
@@ -1847,6 +1873,7 @@ Deno.serve(async (req: Request) => {
       EdgeRuntime.waitUntil(runBroadcastBatch(update));
       return Response.json({ ok: true, queued: true });
     }
+    await processWeeklyAwardNotifications();
     if (update.pre_checkout_query) await handlePreCheckout(update.pre_checkout_query);
     else if (update.message) await handleMessage(update.message);
     else if (update.callback_query) await handleCallback(update.callback_query);

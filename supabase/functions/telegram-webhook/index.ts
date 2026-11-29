@@ -897,7 +897,9 @@ async function getPremiumPrice(tier: "classic" | "vip", userId?: number) {
     personalExpiresAt: "",
   };
   if (!userId) return base;
-  const offers = await db("personal_premium_offers?select=id,discount_percent,expires_at&telegram_id=eq." + userId + "&status=eq.active&expires_at=gt." + encodeURIComponent(new Date().toISOString()) + "&order=created_at.desc&limit=1");
+  const nowIso = new Date().toISOString();
+  await db("personal_premium_offers?telegram_id=eq." + userId + "&status=eq.reserved&reserved_until=lte." + encodeURIComponent(nowIso), "PATCH", { status: "active", reserved_until: null });
+  const offers = await db("personal_premium_offers?select=id,discount_percent,expires_at&telegram_id=eq." + userId + "&status=eq.active&expires_at=gt." + encodeURIComponent(nowIso) + "&order=created_at.desc&limit=1");
   const offer = offers?.[0];
   if (!offer) return base;
   const percent = Number(offer.discount_percent);
@@ -1685,6 +1687,7 @@ async function handleMessage(message: any) {
     else if (session.state === "await_mask") await runSearch(userId, chatId, "mask", { query: text });
   } catch (error) {
     const retryCallback = session.state.startsWith("await_admin_discount_") ? "admin:discount"
+      : session.state === "await_admin_personal_offer_user_id" ? "admin:personal_offer"
       : session.state === "await_word" ? "mode:word"
       : session.state === "await_mask" ? "mode:mask"
       : session.state === "await_trap_username" ? "trap:add"

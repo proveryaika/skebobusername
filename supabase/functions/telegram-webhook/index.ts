@@ -804,7 +804,7 @@ async function showWeeklyLeaderboard(userId: number, chatId: number) {
     (medals[index] ?? (String(index + 1) + ".")) + " " +
     String(entry.name ?? "Пользователь") +
     (entry.username ? " (@" + entry.username + ")" : "") +
-    (entry.is_vip === true ? " 🔴 VIP" : "") +
+    (entry.is_vip === true ? " VIP" : "") +
     " — " + Number(entry.found_count ?? 0) + " найдено" +
     (Number(entry.telegram_id) === userId ? "  ← ты" : "")
   );

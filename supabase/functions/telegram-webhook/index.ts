@@ -30,7 +30,8 @@ function mainKeyboardFor(userId: number) {
       [{ text: "🛠 Выдать премиум по ID", callback_data: "admin:premium" }],
       [{ text: "🔎 Узнать ID", callback_data: "admin:lookup_username" }],
       [{ text: "🧹 Забрать Premium", callback_data: "admin:revoke_premium" }],
-      [{ text: "🎟 Создать промокод", callback_data: "admin:promo:create" }]
+      [{ text: "🎟 Создать промокод", callback_data: "admin:promo:create" }],
+      [{ text: "🏷 Скидка на Premium", callback_data: "admin:discount" }]
     ] : []),
   ] };
 }
@@ -828,6 +829,14 @@ async function showWeeklyLeaderboard(userId: number, chatId: number) {
 async function editScreen(chatId: number, messageId: number, text: string, reply_markup: unknown) {
   await telegram("editMessageText", { chat_id: chatId, message_id: messageId, text, reply_markup });
 }
+
+async function getPremiumPrice(tier: "classic" | "vip") {
+  const rows = await db("premium_discounts?select=stars_per_day,usd_per_day,expires_at&premium_type=eq." + tier + "&expires_at=gt." + encodeURIComponent(new Date().toISOString()) + "&limit=1");
+  const row = rows?.[0];
+  return row ? { stars: Number(row.stars_per_day), usd: Number(row.usd_per_day), expiresAt: String(row.expires_at), discounted: true }
+    : { stars: tier === "vip" ? 43 : 25, usd: tier === "vip" ? 0.60 : 0.35, expiresAt: "", discounted: false };
+}
+function priceLabel(price: number) { return "$" + price.toFixed(2); }
 
 async function showPremium(userId: number, chatId: number, messageId: number) {
   const rows = await db("profiles?select=premium_until,premium_type&telegram_id=eq." + userId + "&limit=1");

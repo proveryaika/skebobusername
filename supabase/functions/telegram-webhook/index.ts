@@ -1,6 +1,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { TelegramClient, MemoryStorage } from "jsr:@mtcute/deno@0.32.8";
 import QRCode from "npm:qrcode@1.5.4";
+import { PNG } from "npm:pngjs@7.0.0";
 
 const BOT_TOKEN = Deno.env.get("BOT_TOKEN") ?? "";
 const WEBHOOK_SECRET = Deno.env.get("TELEGRAM_WEBHOOK_SECRET") ?? "";
@@ -13,6 +14,9 @@ const TELEGRAM_SESSION_ENCRYPTION_KEY = Deno.env.get("TELEGRAM_SESSION_ENCRYPTIO
 const GRAM_RECEIVE_ADDRESS = "UQDVnyA5v_uLgb7lh_JRe5RfPVhj0MebqrRt0LdlJkavsQuP";
 
 const BOT_OWNER_ID = 8032877285;
+const VIP_BADGE_STICKER_SET = "usernamehunt_vip_badge_by_usernamehunt1_bot";
+const VIP_BADGE_IMAGE_URL = "https://raw.githubusercontent.com/proveryaika/skebobusername/main/IMG_20261129_161207_169.png";
+let vipBadgeCustomEmojiIdCache: string | null | undefined;
 // The owner is the only administrator currently configured for this bot.
 const BOT_ADMIN_IDS = new Set<number>([BOT_OWNER_ID]);
 function isBotAdmin(userId: number) { return BOT_ADMIN_IDS.has(userId); }
@@ -59,6 +63,85 @@ async function telegram(method: string, body: Record<string, unknown>) {
   return data.result;
 }
 
+
+
+async function telegramMultipart(method: string, form: FormData) {
+  const response = await fetch("https://api.telegram.org/bot" + BOT_TOKEN + "/" + method, {
+    method: "POST",
+    body: form,
+  });
+  const data = await response.json();
+  if (!response.ok || !data.ok) {
+    throw new Error("Telegram API " + method + ": " + JSON.stringify(data));
+  }
+  return data.result;
+}
+
+async function ensureVipBadgeCustomEmojiId(): Promise<string | null> {
+  if (vipBadgeCustomEmojiIdCache !== undefined) return vipBadgeCustomEmojiIdCache;
+  try {
+    let stickerSet: any;
+    try {
+      stickerSet = await telegram("getStickerSet", { name: VIP_BADGE_STICKER_SET });
+    } catch (error) {
+      if (!String(error).includes("STICKERSET_INVALID")) throw error;
+
+      const imageResponse = await fetch(VIP_BADGE_IMAGE_URL);
+      if (!imageResponse.ok) throw new Error("Не удалось загрузить VIP badge из GitHub: " + imageResponse.status);
+      const source = PNG.sync.read(new Uint8Array(await imageResponse.arrayBuffer()));
+      const size = 100;
+      const scale = Math.min(size / source.width, size / source.height);
+      const drawWidth = Math.max(1, Math.round(source.width * scale));
+      const drawHeight = Math.max(1, Math.round(source.height * scale));
+      const offsetX = Math.floor((size - drawWidth) / 2);
+      const offsetY = Math.floor((size - drawHeight) / 2);
+      const output = new PNG({ width: size, height: size });
+      for (let y = 0; y < drawHeight; y++) {
+        for (let x = 0; x < drawWidth; x++) {
+          const sourceX = Math.min(source.width - 1, Math.floor(x / scale));
+          const sourceY = Math.min(source.height - 1, Math.floor(y / scale));
+          const sourceIndex = (sourceY * source.width + sourceX) * 4;
+          const targetIndex = ((offsetY + y) * size + offsetX + x) * 4;
+          output.data[targetIndex] = source.data[sourceIndex];
+          output.data[targetIndex + 1] = source.data[sourceIndex + 1];
+          output.data[targetIndex + 2] = source.data[sourceIndex + 2];
+          output.data[targetIndex + 3] = source.data[sourceIndex + 3];
+        }
+      }
+      const stickerBytes = PNG.sync.write(output, { deflateLevel: 9, deflateStrategy: 3 });
+      if (stickerBytes.length > 64 * 1024) {
+        throw new Error("VIP badge после уменьшения превышает лимит 64 КБ для статического custom emoji.");
+      }
+
+      const form = new FormData();
+      form.append("user_id", String(BOT_OWNER_ID));
+      form.append("name", VIP_BADGE_STICKER_SET);
+      form.append("title", "UsernameHunt VIP Badge");
+      form.append("sticker_type", "custom_emoji");
+      form.append("needs_repainting", "false");
+      form.append("stickers", JSON.stringify([{
+        sticker: "attach://vip_badge",
+        format: "static",
+        emoji_list: ["☑️"],
+      }]));
+      form.append("vip_badge", new Blob([stickerBytes], { type: "image/png" }), "vip_badge.png");
+      await telegramMultipart("createNewStickerSet", form);
+      stickerSet = await telegram("getStickerSet", { name: VIP_BADGE_STICKER_SET });
+    }
+
+    const sticker = Array.isArray(stickerSet?.stickers)
+      ? stickerSet.stickers.find((item: any) => typeof item.custom_emoji_id === "string")
+      : null;
+    if (!sticker?.custom_emoji_id) throw new Error("Telegram не вернул custom_emoji_id для VIP badge.");
+    vipBadgeCustomEmojiIdCache = String(sticker.custom_emoji_id);
+    console.info("VIP badge custom emoji ready");
+    return vipBadgeCustomEmojiIdCache;
+  } catch (error) {
+    vipBadgeCustomEmojiIdCache = null;
+    console.warn("VIP badge custom emoji unavailable; using Unicode fallback:", String((error as Error)?.message ?? error).slice(0, 220));
+    return null;
+  }
+}
 
 async function sendQrPhoto(chatId: number, url: string, oldMessageId?: number) {
   const png = await QRCode.toBuffer(url, { type: "png", width: 512, margin: 2 });
@@ -322,8 +405,11 @@ async function handleMtprotoAuthMessage(chatId: number, text: string, state: any
 function screen(text: string, reply_markup: unknown = { inline_keyboard: backMain }) {
   return { text, reply_markup };
 }
-async function show(chatId: number, text: string, reply_markup: unknown) {
-  return await telegram("sendMessage", { chat_id: chatId, text, reply_markup });
+async function show(chatId: number, text: string, reply_markup: unknown, entities?: unknown[]) {
+  return await telegram("sendMessage", {
+    chat_id: chatId, text, reply_markup,
+    ...(entities?.length ? { entities } : {}),
+  });
 }
 
 async function processWeeklyAwardNotifications() {
@@ -920,20 +1006,50 @@ async function showWeeklyLeaderboard(userId: number, chatId: number) {
   const result = await db("rpc/get_weekly_leaderboard", "POST", {});
   const leaders = Array.isArray(result?.leaders) ? result.leaders : [];
   const medals = ["🥇", "🥈", "🥉"];
-  const lines = leaders.map((entry: any, index: number) =>
-    (medals[index] ?? (String(index + 1) + ".")) + " " +
-    String(entry.name ?? "Пользователь") +
-    (entry.username ? " (@" + entry.username + ")" : "") +
-    (entry.is_vip === true ? " VIP" : "") +
-    " — " + Number(entry.found_count ?? 0) + " найдено" +
-    (Number(entry.telegram_id) === userId ? "  ← ты" : "")
-  );
+  const vipEmojiId = leaders.some((entry: any) => entry.is_vip === true)
+    ? await ensureVipBadgeCustomEmojiId()
+    : null;
+  const header = "🏆 РЕЙТИНГ НЕДЕЛИ\n━━━━━━━━━━━━━━\n\n";
+  const lines: string[] = [];
+  const entities: any[] = [];
+  let textOffset = header.length;
+
+  leaders.forEach((entry: any, index: number) => {
+    const prefix = (medals[index] ?? (String(index + 1) + ".")) + " ";
+    let line = prefix + String(entry.name ?? "Пользователь");
+    if (entry.is_vip === true) {
+      line += " ☑️";
+      if (vipEmojiId) {
+        entities.push({
+          type: "custom_emoji",
+          offset: textOffset + line.length - 2,
+          length: 2,
+          custom_emoji_id: vipEmojiId,
+        });
+      }
+    }
+    if (entry.username) line += " (@" + entry.username + ")";
+    line += " — " + Number(entry.found_count ?? 0) + " найдено";
+    if (Number(entry.telegram_id) === userId) line += "  ← ты";
+    lines.push(line);
+    textOffset += line.length + (index < leaders.length - 1 ? 1 : 0);
+  });
+
   const myPlace = leaders.findIndex((entry: any) => Number(entry.telegram_id) === userId);
-  const text = "🏆 РЕЙТИНГ НЕДЕЛИ\n━━━━━━━━━━━━━━\n\n" +
+  const text = header +
     (lines.length ? lines.join("\n") : "На этой неделе пока нет подтверждённых находок.") +
     "\n\n🎁 За 1-е место — 1 день Premium Classic. Если лидер уже использует VIP, награда переходит следующему участнику без активного VIP." +
     "\n🕛 Новый сезон начинается каждый понедельник в 00:00 по Хельсинки." +
     (myPlace < 0 ? "\n\nТебя пока нет в топ-10. Продолжай искать!" : "");
+
+  if (entities.length) {
+    try {
+      await show(chatId, text, { inline_keyboard: [[{ text: "🔄 Обновить рейтинг", callback_data: "menu:leaderboard" }], ...backMain] }, entities);
+      return;
+    } catch (error) {
+      console.warn("Telegram rejected VIP custom emoji; sending fallback check mark:", String((error as Error)?.message ?? error).slice(0, 180));
+    }
+  }
   await show(chatId, text, { inline_keyboard: [[{ text: "🔄 Обновить рейтинг", callback_data: "menu:leaderboard" }], ...backMain] });
 }
 async function editScreen(chatId: number, messageId: number, text: string, reply_markup: unknown) {

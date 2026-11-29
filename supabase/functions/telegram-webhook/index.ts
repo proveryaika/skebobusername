@@ -912,7 +912,7 @@ async function executeQueuedSearch(userId: number, chatId: number, mode: string,
       throw new Error("QUEUE_TRANSIENT_RETRY:" + rawError.slice(0, 350));
     }
     await show(chatId,
-      "⚠️ ПРОВЕРКА TELEGRAM НЕ УДАЛАСЬ\\n\\n" + rawError +
+      "⚠️ ПРОВЕРКА TELEGRAM НЕ УДАЛАСЬ\\n\\n"\n\n" + rawError +
       "\n\nЗапрос не потерян. Если ошибка временная, попробуй позже.",
       { inline_keyboard: [[{ text: "🔄 Повторить", callback_data: againSearchCallback(mode, options.digits ?? false) }], ...backMain] }
     );

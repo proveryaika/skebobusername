@@ -1444,6 +1444,55 @@ async function handleMessage(message: any) {
       });
       return;
     }
+    else if (session.state === "await_admin_discount_duration") {
+      const amount = Number(text);
+      const unit = String(session.payload?.unit ?? "");
+      const max = unit === "days" ? 365 : 525600;
+      if (!/^\d+$/.test(text) || !Number.isSafeInteger(amount) || amount < 1 || amount > max) {
+        await show(chatId, "Введи целое число от 1 до " + max + ".", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:discount:cancel" }], ...backMain] });
+        return;
+      }
+      const minutes = unit === "days" ? amount * 1440 : amount;
+      await setSession(userId, "await_admin_discount_stars", { ...session.payload, duration_minutes: minutes });
+      await show(chatId, "⭐ Введи новую цену за 1 день в Stars (целое число от 1 до 100000).", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:discount:cancel" }], ...backMain] });
+      return;
+    }
+    else if (session.state === "await_admin_discount_stars") {
+      const stars = Number(text);
+      if (!/^\d+$/.test(text) || !Number.isSafeInteger(stars) || stars < 1 || stars > 100000) {
+        await show(chatId, "Цена в Stars должна быть целым числом от 1 до 100000.", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:discount:cancel" }], ...backMain] });
+        return;
+      }
+      await setSession(userId, "await_admin_discount_usd", { ...session.payload, stars_per_day: stars });
+      await show(chatId, "💵 Введи новую цену за 1 день в долларах (например, 0.25).", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:discount:cancel" }], ...backMain] });
+      return;
+    }
+    else if (session.state === "await_admin_discount_usd") {
+      const usd = Number(text.replace(",", "."));
+      if (!/^\d+(?:[.,]\d{1,2})?$/.test(text) || !Number.isFinite(usd) || usd < 0.01 || usd > 10000) {
+        await show(chatId, "Введи цену в формате 0.25 (от 0.01 до 10000 долларов).", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:discount:cancel" }], ...backMain] });
+        return;
+      }
+      const tier = session.payload?.premium_type === "vip" ? "vip" : "classic";
+      const duration = Number(session.payload?.duration_minutes);
+      const stars = Number(session.payload?.stars_per_day);
+      if (!Number.isSafeInteger(duration) || duration < 1 || !Number.isSafeInteger(stars) || stars < 1) throw new Error("Настройки скидки повреждены. Начни заново.");
+      const expiresAt = new Date(Date.now() + duration * 60000).toISOString();
+      await db("premium_discounts?on_conflict=premium_type", "POST", {
+        premium_type: tier, stars_per_day: stars, usd_per_day: Number(usd.toFixed(2)),
+        expires_at: expiresAt, updated_by: BOT_OWNER_ID, updated_at: new Date().toISOString(),
+      });
+      await clearSession(userId);
+      const oldStars = tier === "vip" ? 43 : 25;
+      const oldUsd = tier === "vip" ? 0.60 : 0.35;
+      const durationLabel = duration % 1440 === 0 ? (duration / 1440) + " дн." : duration + " мин.";
+      await show(chatId, "✅ СКИДКА УСТАНОВЛЕНА\n\n👑 " + (tier === "vip" ? "Premium VIP" : "Premium Classic") +
+        "\n⭐ Цена: " + oldStars + " → " + stars + " Stars/день" +
+        "\n💵 Цена: $" + oldUsd.toFixed(2) + " → $" + Number(usd).toFixed(2) + "/день" +
+        "\n⏳ Действует: " + durationLabel + "\n📅 До: " + new Date(expiresAt).toLocaleString("ru-RU"),
+        { inline_keyboard: [[{ text: "🏷 Настроить ещё", callback_data: "admin:discount" }], ...backMain] });
+      return;
+    }
     else if (session.state === "await_admin_promo_uses") {
       const uses = Number(text);
       if (!/^\d+$/.test(text) || !Number.isSafeInteger(uses) || uses < 1 || uses > 100000) {
@@ -1612,6 +1661,40 @@ async function handleCallback(callback: any) {
     if (userId !== BOT_OWNER_ID) return;
     await clearSession(userId);
     await editScreen(chatId, messageId, "Рассылка отменена. Ничего не отправлено.", { inline_keyboard: [[{ text: "⬅️ В профиль", callback_data: "menu:profile" }], ...backMain] });
+    return;
+  }
+  if (data === "admin:discount") {
+    if (userId !== BOT_OWNER_ID) return;
+    await editScreen(chatId, messageId, "🏷 СКИДКА НА PREMIUM\n\nВыбери тариф, на который установить скидку:", { inline_keyboard: [
+      [{ text: "🟦 Premium Classic", callback_data: "admin:discount:tier:classic" }],
+      [{ text: "💎 Premium VIP", callback_data: "admin:discount:tier:vip" }],
+      [{ text: "Отмена", callback_data: "admin:cancel" }], ...backMain,
+    ]});
+    return;
+  }
+  if (data.startsWith("admin:discount:tier:")) {
+    if (userId !== BOT_OWNER_ID) return;
+    const tier = data.endsWith(":vip") ? "vip" : "classic";
+    await setSession(userId, "await_admin_discount_unit", { premium_type: tier });
+    await editScreen(chatId, messageId, "⏳ На какой срок включить скидку для " + (tier === "vip" ? "Premium VIP" : "Premium Classic") + "?", { inline_keyboard: [
+      [{ text: "📅 В днях", callback_data: "admin:discount:unit:days" }, { text: "⏱ В минутах", callback_data: "admin:discount:unit:minutes" }],
+      [{ text: "Отмена", callback_data: "admin:discount:cancel" }], ...backMain,
+    ]});
+    return;
+  }
+  if (data.startsWith("admin:discount:unit:")) {
+    if (userId !== BOT_OWNER_ID) return;
+    const session = await getSession(userId);
+    if (session?.state !== "await_admin_discount_unit") return;
+    const unit = data.endsWith(":days") ? "days" : "minutes";
+    await setSession(userId, "await_admin_discount_duration", { ...session.payload, unit });
+    await editScreen(chatId, messageId, unit === "days" ? "📅 Сколько дней действует скидка? (1–365)" : "⏱ Сколько минут действует скидка? (1–525600)", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:discount:cancel" }], ...backMain] });
+    return;
+  }
+  if (data === "admin:discount:cancel") {
+    if (userId !== BOT_OWNER_ID) return;
+    await clearSession(userId);
+    await editScreen(chatId, messageId, "Настройка скидки отменена.", { inline_keyboard: [[{ text: "🏷 Скидка на Premium", callback_data: "admin:discount" }], ...backMain] });
     return;
   }
   if (data === "admin:promo:create") {

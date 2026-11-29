@@ -913,7 +913,7 @@ async function executeQueuedSearch(userId: number, chatId: number, mode: string,
     }
     await show(chatId,
       "⚠️ ПРОВЕРКА TELEGRAM НЕ УДАЛАСЬ\\n\\n" + rawError +
-      "\\n\\nЗапрос не потерян. Если ошибка временная, попробуй позже.",
+      "\n\nЗапрос не потерян. Если ошибка временная, попробуй позже.",
       { inline_keyboard: [[{ text: "🔄 Повторить", callback_data: againSearchCallback(mode, options.digits ?? false) }], ...backMain] }
     );
     return;
@@ -2589,7 +2589,7 @@ async function processNextQueuedUsernameSearch(): Promise<boolean> {
       }
       const transient = message.match(/^QUEUE_TRANSIENT_RETRY:(.*)$/s);
       if (transient) {
-        const previousAttempt = Number(String(job.last_error ?? "").match(/TRANSIENT_RETRY_(\\d+)/)?.[1] ?? 0);
+        const previousAttempt = Number(String(job.last_error ?? "").match(/TRANSIENT_RETRY_(\d+)/)?.[1] ?? 0);
         const attempt = previousAttempt + 1;
         if (attempt <= 5) {
           const delaySeconds = Math.min(15 * 60, 30 * (2 ** (attempt - 1)));

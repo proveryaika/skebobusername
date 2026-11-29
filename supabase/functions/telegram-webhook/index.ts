@@ -2466,7 +2466,7 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
     });
     const inserted = await db("username_search_jobs?select=id&telegram_id=eq." + userId + "&order=created_at.desc,id.desc&limit=1");
     const job = Array.isArray(inserted) ? inserted[0] : null;
-    const queued = await db("username_search_jobs?select=id&status=eq.queued&order=created_at.asc,id.asc");
+    const queued = await db("username_search_jobs?select=id&status=in.(queued,running)&order=created_at.asc,id.asc");
     const position = Array.isArray(queued) && job
       ? Math.max(1, queued.findIndex((item: any) => Number(item.id) === Number(job.id)) + 1)
       : 1;

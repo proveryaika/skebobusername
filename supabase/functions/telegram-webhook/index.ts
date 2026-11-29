@@ -782,6 +782,15 @@ async function handleStart(message: any) {
   await show(chatId, "🔍 UsernameHunt — главное меню\n━━━━━━━━━━━━━━\n\nВыберите раздел 👇", mainKeyboardFor(user.id));
 }
 
+async function getMtprotoFloodCooldown(): Promise<number> {
+  const rows = await db("mtproto_flood_cooldown?select=blocked_until&id=eq.true&limit=1").catch(() => []);
+  const until = Array.isArray(rows) && rows[0]?.blocked_until ? new Date(rows[0].blocked_until).getTime() : 0;
+  return Math.max(0, Math.ceil((until - Date.now()) / 1000));
+}
+async function setMtprotoFloodCooldown(seconds: number) {
+  const until = new Date(Date.now() + seconds * 1000).toISOString();
+  await db("mtproto_flood_cooldown?on_conflict=id", "POST", { id: true, blocked_until: until, updated_at: new Date().toISOString() });
+}
 async function findFreeUsername(candidates: string[]): Promise<string | null> {
   const state = await getMtprotoState();
   if (!state || state.auth_stage !== "authorized" || !state.session_ciphertext) {
@@ -805,7 +814,7 @@ async function findFreeUsername(candidates: string[]): Promise<string | null> {
         const message = String((error as Error)?.message ?? error);
         if (!/USERNAME_(?:INVALID|OCCUPIED|PURCHASE_AVAILABLE)/.test(message)) throw error;
       }
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await new Promise((resolve) => setTimeout(resolve, 3000));
     }
     return null;
   } finally {

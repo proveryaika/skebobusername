@@ -804,19 +804,55 @@ async function findFreeUsername(candidates: string[]): Promise<string | null> {
       await saveMtprotoState("disconnected", null);
       throw new Error("Подключённый Telegram-аккаунт не совпадает с аккаунтом владельца. Повтори /mtlogin.");
     }
-    // Keep requests to the owner's MTProto account deliberately slow to avoid Telegram FLOOD_WAIT.
-    for (const username of candidates.slice(0, 10)) {
-      if (!/^[a-z][a-z0-9_]{4,31}$/.test(username)) continue;
+    // Reuse recent negative checks so repeated searches do not hit Telegram again.
+    const validCandidates = unique(candidates.filter((username) => /^[a-z][a-z0-9_]{4,31}$/.test(username)));
+    let cachedUnavailable = new Set<string>();
+    try {
+      const filter = validCandidates.map((username) => encodeURIComponent(username)).join(",");
+      if (filter) {
+        const cached = await db(
+          "username_check_cache?select=username&username=in.(" + filter + ")&expires_at=gt." + encodeURIComponent(new Date().toISOString())
+        );
+        cachedUnavailable = new Set((Array.isArray(cached) ? cached : []).map((row: any) => String(row.username)));
+      }
+    } catch (error) {
+      console.warn("Username negative cache read failed; continuing without cache:", String(error).slice(0, 160));
+    }
+
+    const newlyUnavailable: string[] = [];
+    let found: string | null = null;
+    let attempts = 0;
+    // Eight checks with a five-second gap are intentionally conservative.
+    for (const username of validCandidates) {
+      if (cachedUnavailable.has(username)) continue;
+      if (attempts >= 8) break;
+      attempts++;
       try {
         const available = await tg.call({ _: "account.checkUsername", username });
-        if (available === true) return username;
+        if (available === true) {
+          found = username;
+          break;
+        }
+        newlyUnavailable.push(username);
       } catch (error) {
         const message = String((error as Error)?.message ?? error);
         if (!/USERNAME_(?:INVALID|OCCUPIED|PURCHASE_AVAILABLE)/.test(message)) throw error;
+        newlyUnavailable.push(username);
       }
-      await new Promise((resolve) => setTimeout(resolve, 3000));
+      if (attempts < 8) await new Promise((resolve) => setTimeout(resolve, 5000));
     }
-    return null;
+
+    if (newlyUnavailable.length) {
+      try {
+        const expiresAt = new Date(Date.now() + 3 * 60 * 1000).toISOString();
+        await db("username_check_cache?on_conflict=username", "POST", newlyUnavailable.map((username) => ({
+          username, checked_at: new Date().toISOString(), expires_at: expiresAt,
+        })));
+      } catch (error) {
+        console.warn("Username negative cache write failed:", String(error).slice(0, 160));
+      }
+    }
+    return found;
   } finally {
     await tg.disconnect().catch(() => {});
   }

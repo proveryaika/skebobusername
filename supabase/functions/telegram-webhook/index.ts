@@ -810,7 +810,7 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
   else candidates = searchMode === "readable"
     ? unique(Array.from({ length: 60 }, () => generateReadable(6))) : generateTrap(240);
 
-  const quota = await db("rpc/consume_daily_search", "POST", {
+  let quota = await db("rpc/consume_daily_search", "POST", {
     p_telegram_id: userId, p_mode: mode, p_include_digits: options.digits ?? null,
   });
   if (!quota?.allowed) {
@@ -864,8 +864,30 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
         (quota.bonus_remaining > 0 ? "\n🎁 Бонусных запросов · " + quota.bonus_remaining : "");
   const againCallback = mode === "word" ? "search:again:word:0" : mode === "mask" ? "search:again:mask:0" : "search:again:" + mode + ":" + (options.digits ? "1" : "0");
   if (!checked.length) {
+    let refunded = false;
+    if (Array.isArray(latestSearch) && latestSearch.length) {
+      try {
+        refunded = await db("rpc/refund_unproductive_search", "POST", {
+          p_telegram_id: userId,
+          p_search_history_id: Number(latestSearch[0].id),
+          p_restore_bonus: Number(quota.bonus_used ?? 0) > 0,
+        }) === true;
+      } catch (error) {
+        console.error("Could not refund unproductive search:", String((error as Error)?.message ?? error).slice(0, 180));
+      }
+    }
+    if (refunded) {
+      if (Number(quota.bonus_used ?? 0) > 0) {
+        quota = { ...quota, bonus_remaining: Number(quota.bonus_remaining ?? 0) + 1 };
+      } else if (quota.remaining !== null && quota.remaining !== undefined) {
+        quota = { ...quota, remaining: Number(quota.remaining) + 1 };
+      }
+    }
+    const refundNote = refunded
+      ? "\n\n↩️ Запрос возвращён — дневной лимит не потрачен."
+      : "\n\nПопробуй новый поиск с другими вариантами.";
     await show(chatId,
-      "😕 Среди проверенных вариантов Telegram не подтвердил ни одного свободного имени. Непроверенные варианты я не показываю.\n\nПопробуй новый поиск с другими вариантами.\n\n" + remaining,
+      "😕 Среди проверенных вариантов Telegram не подтвердил ни одного свободного имени. Непроверенные варианты я не показываю." + refundNote + "\n\n" + remaining,
       { inline_keyboard: [[{ text: "🔄 Проверить ещё", callback_data: againCallback }], [{ text: "🔎 В меню поиска", callback_data: "menu:search" }], ...backMain] }
     );
     return;
@@ -1846,34 +1868,72 @@ async function handleMessage(message: any) {
       }
       return;
     }
+    else if (session.state === "await_support_reply") {
+      if (userId !== BOT_OWNER_ID) {
+        await clearSession(userId);
+        await show(chatId, "⛔ Нет доступа.", mainKeyboardFor(userId));
+        return;
+      }
+      const ticketId = Number(session.payload?.ticket_id ?? 0);
+      if (!Number.isSafeInteger(ticketId) || ticketId <= 0 || !text) {
+        await show(chatId, "Не удалось определить обращение или ответ пуст. Отправь ответ ещё раз.", mainKeyboardFor(userId));
+        return;
+      }
+      const tickets = await db("support_tickets?select=id,telegram_id,status&id=eq." + ticketId + "&limit=1");
+      const ticket = Array.isArray(tickets) ? tickets[0] : null;
+      if (!ticket || ticket.status !== "open") {
+        await clearSession(userId);
+        await show(chatId, "Обращение уже закрыто или не найдено.", mainKeyboardFor(userId));
+        return;
+      }
+      await show(Number(ticket.telegram_id),
+        "💬 ОТВЕТ ПОДДЕРЖКИ\n━━━━━━━━━━━━━━\n\n" + text.slice(0, 3500) + "\n\nТвоё обращение рассмотрено. Если появится другой вопрос, можешь написать в поддержку снова.",
+        { inline_keyboard: [[{ text: "💬 Поддержка", callback_data: "menu:support" }], ...backMain] }
+      );
+      await db("support_tickets?id=eq." + ticketId, "PATCH", {
+        status: "answered", admin_reply: text.slice(0, 3500), answered_at: new Date().toISOString(),
+      });
+      await clearSession(userId);
+      await show(chatId, "✅ Ответ отправлен. Обращение #" + ticketId + " отмечено как рассмотренное.", mainKeyboardFor(userId));
+      return;
+    }
     else if (session.state === "await_trap_username") {
-      if (session.payload?.purpose === "rarity") {
-        const username = text.replace(/^https?:\/\/t\.me\//i, "").replace(/^@/, "").replace(/\/$/, "").toLowerCase();
-        if (!/^[a-z][a-z0-9_]{4,31}$/.test(username)) {
-          await show(chatId, "❌ Неверный формат. Введи ник длиной 5–32 символа: латинские буквы, цифры и _. Например @username.", {
-            inline_keyboard: [[{ text: "Отмена", callback_data: "menu:search" }], ...backMain],
+      if (session.payload?.purpose === "support") {
+        if (!text || text.length < 5) {
+          await show(chatId, "Опиши проблему или вопрос подробнее (не менее 5 символов).", {
+            inline_keyboard: [[{ text: "✖ Отмена", callback_data: "support:cancel" }], ...backMain],
           });
           return;
         }
+        const pending = await db("support_tickets?select=id&telegram_id=eq." + userId + "&status=eq.open&limit=1");
+        if (Array.isArray(pending) && pending.length) {
+          await clearSession(userId);
+          await show(chatId, "У тебя уже есть обращение, которое ожидает рассмотрения. Второе отправить можно будет после ответа администрации.", mainKeyboardFor(userId));
+          return;
+        }
+        await db("support_tickets", "POST", {
+          telegram_id: userId,
+          username: message.from.username ?? null,
+          first_name: [message.from.first_name, message.from.last_name].filter(Boolean).join(" ") || null,
+          message: text.slice(0, 3500),
+          status: "open",
+        });
+        const created = await db("support_tickets?select=id&telegram_id=eq." + userId + "&status=eq.open&order=created_at.desc&limit=1");
+        const ticketId = Number(created?.[0]?.id ?? 0);
         await clearSession(userId);
-        const rating = calculateUsernameRarity(username);
-        await show(chatId,
-          "💎 РЕЙТИНГ РЕДКОСТИ НИКА\n━━━━━━━━━━━━━━\n\n" +
-          "🔎 @" + username + "\n" +
-          "⭐ Оценка · " + rating.score + "/100\n" +
-          "🏷 Категория · " + rating.category + "\n\n" +
-          "📊 Почему такая оценка:\n" + rating.reasons.map((reason: string) => "• " + reason).join("\n") +
-          "\n\nℹ️ " + rating.note,
-          { inline_keyboard: [
-            [{ text: "🔗 Открыть ник", url: "https://t.me/" + username }],
-            [{ text: "💎 Оценить другой ник", callback_data: "rarity:check" }],
-            [{ text: "⬅️ К поиску", callback_data: "menu:search" }],
-            ...backMain,
-          ] });
-      } else {
-        await createTrapFromInput(userId, chatId, text);
+        const usernameLabel = message.from.username ? "@" + message.from.username : "не указан";
+        await show(BOT_OWNER_ID,
+          "📩 НОВОЕ ОБРАЩЕНИЕ В ПОДДЕРЖКУ\n━━━━━━━━━━━━━━\n\n" +
+          "👤 Имя: " + ([message.from.first_name, message.from.last_name].filter(Boolean).join(" ") || "не указано") + "\n" +
+          "🔗 Username: " + usernameLabel + "\n" +
+          "🆔 Telegram ID: " + userId + "\n" +
+          "📝 Обращение #" + ticketId + "\n\n" + text.slice(0, 3500),
+          { inline_keyboard: [[{ text: "↩️ Ответить", callback_data: "support:reply:" + ticketId }]] }
+        );
+        await show(chatId, "✅ Обращение отправлено владельцу бота. Оно ожидает рассмотрения администрацией.\n\nПока мы не ответим, новое обращение отправить нельзя.", mainKeyboardFor(userId));
+        return;
       }
-    }
+      if (session.payload?.purpose === "rarity") {
     else if (session.state === "await_premium_days") {
       const days = Number(text);
       await clearSession(userId);
@@ -2133,13 +2193,47 @@ async function handleCallback(callback: any) {
   }
   if (data === "menu:leaderboard") { await showWeeklyLeaderboard(userId, chatId); return; }
   if (data === "menu:support") {
+    const pending = await db("support_tickets?select=id,created_at&telegram_id=eq." + userId + "&status=eq.open&limit=1");
+    if (Array.isArray(pending) && pending.length) {
+      await editScreen(chatId, messageId,
+        "💬 ПОДДЕРЖКА\n━━━━━━━━━━━━━━\n\nУ тебя уже есть обращение, которое ожидает рассмотрения администрацией.\n\nПока мы не ответим на него, новое обращение отправить нельзя. Спасибо за понимание!",
+        { inline_keyboard: [[{ text: "⬅️ В главное меню", callback_data: "menu:home" }]] }
+      );
+      return;
+    }
+    await setSession(userId, "await_trap_username", { purpose: "support" });
     await editScreen(chatId, messageId,
-      "💬 ПОДДЕРЖКА\n━━━━━━━━━━━━━━\n\nЕсли возник вопрос или нужна помощь — напиши напрямую:",
-      { inline_keyboard: [
-        [{ text: "✉️ Написать в поддержку", url: "https://t.me/zdyet" }],
-        [{ text: "⬅️ В главное меню", callback_data: "menu:main" }],
-      ]}
+      "💬 ПОДДЕРЖКА\n━━━━━━━━━━━━━━\n\nОпиши свою проблему или вопрос полностью одним сообщением.\n\nОбращение напрямую поступит владельцу бота. Пожалуйста, дождись рассмотрения администрацией. Пока предыдущее обращение не рассмотрено, отправить второе нельзя.",
+      { inline_keyboard: [[{ text: "✖ Отмена", callback_data: "support:cancel" }], ...backMain] }
     );
+    return;
+  }
+  if (data === "support:cancel") {
+    const current = await getSession(userId);
+    if (current?.state === "await_trap_username" && current?.payload?.purpose === "support") await clearSession(userId);
+    await editScreen(chatId, messageId, "Отправка обращения отменена.", { inline_keyboard: [[{ text: "💬 Поддержка", callback_data: "menu:support" }], ...backMain] });
+    return;
+  }
+  if (data.startsWith("support:reply:")) {
+    if (!isBotAdmin(userId)) return;
+    const ticketId = Number(data.slice("support:reply:".length));
+    if (!Number.isSafeInteger(ticketId) || ticketId <= 0) return;
+    const tickets = await db("support_tickets?select=id,telegram_id,status&id=eq." + ticketId + "&limit=1");
+    const ticket = Array.isArray(tickets) ? tickets[0] : null;
+    if (!ticket || ticket.status !== "open") {
+      await show(chatId, "Это обращение уже закрыто или не найдено.", mainKeyboardFor(userId));
+      return;
+    }
+    await setSession(userId, "await_support_reply", { ticket_id: ticketId });
+    await editScreen(chatId, messageId,
+      "✍️ ОТВЕТ НА ОБРАЩЕНИЕ #" + ticketId + "\n\nОтправь ответ пользователю одним сообщением. После успешной отправки обращение будет отмечено как рассмотренное.",
+      { inline_keyboard: [[{ text: "✖ Отмена", callback_data: "support:reply_cancel" }], ...backMain] }
+    );
+    return;
+  }
+  if (data === "support:reply_cancel") {
+    if (isBotAdmin(userId)) await clearSession(userId);
+    await editScreen(chatId, messageId, "Ответ отменён. Обращение остаётся открытым.", mainKeyboardFor(userId));
     return;
   }
   if (data.startsWith("premium:tier:")) {

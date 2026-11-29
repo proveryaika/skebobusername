@@ -312,6 +312,73 @@ function screen(text: string, reply_markup: unknown = { inline_keyboard: backMai
 async function show(chatId: number, text: string, reply_markup: unknown) {
   return await telegram("sendMessage", { chat_id: chatId, text, reply_markup });
 }
+
+async function copyBroadcastMessage(chatId: number, sourceChatId: number, sourceMessageId: number): Promise<boolean> {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const response = await fetch("https://api.telegram.org/bot" + BOT_TOKEN + "/copyMessage", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, from_chat_id: sourceChatId, message_id: sourceMessageId }),
+    });
+    const data = await response.json();
+    if (response.ok && data.ok) return true;
+    const errorCode = Number(data?.error_code ?? response.status);
+    if (errorCode === 429) {
+      const retryAfter = Math.max(1, Math.min(60, Number(data?.parameters?.retry_after ?? 2)));
+      await new Promise((resolve) => setTimeout(resolve, retryAfter * 1000 + 250));
+      continue;
+    }
+    if (errorCode === 400 || errorCode === 403) return false;
+    console.warn("Broadcast copy failed", { errorCode });
+    return false;
+  }
+  return false;
+}
+
+async function runBroadcastBatch(job: any) {
+  const sourceChatId = Number(job.source_chat_id);
+  const sourceMessageId = Number(job.source_message_id);
+  let lastId = Number(job.last_id ?? 0);
+  let sent = Number(job.sent ?? 0);
+  let failed = Number(job.failed ?? 0);
+  if (!Number.isSafeInteger(sourceChatId) || !Number.isSafeInteger(sourceMessageId) ||
+      !Number.isSafeInteger(lastId) || !Number.isSafeInteger(sent) || !Number.isSafeInteger(failed)) {
+    throw new Error("Некорректные параметры глобальной рассылки.");
+  }
+  try {
+    const users = await db("profiles?select=telegram_id&telegram_id=gt." + lastId + "&order=telegram_id.asc&limit=250");
+    const rows = Array.isArray(users) ? users : [];
+    for (const row of rows) {
+      const targetId = Number(row.telegram_id);
+      lastId = targetId;
+      if (!Number.isSafeInteger(targetId) || targetId <= 0 || targetId === BOT_OWNER_ID) continue;
+      if (await copyBroadcastMessage(targetId, sourceChatId, sourceMessageId)) sent++;
+      else failed++;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    if (rows.length === 250) {
+      await show(sourceChatId, "📢 Рассылка продолжается…\n\nУже доставлено: " + sent + "\nНе доставлено: " + failed, mainKeyboardFor(BOT_OWNER_ID));
+      const response = await fetch(SUPABASE_URL + "/functions/v1/telegram-webhook?forceFunctionRegion=eu-west-2", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-telegram-bot-api-secret-token": WEBHOOK_SECRET },
+        body: JSON.stringify({
+          __broadcast_worker: true, source_chat_id: sourceChatId, source_message_id: sourceMessageId,
+          last_id: lastId, sent, failed,
+        }),
+      });
+      if (!response.ok) throw new Error("Не удалось запустить следующий пакет рассылки: HTTP " + response.status);
+      return;
+    }
+    await show(sourceChatId,
+      "✅ ГЛОБАЛЬНАЯ РАССЫЛКА ЗАВЕРШЕНА\n━━━━━━━━━━━━━━\n\n📨 Доставлено: " + sent + "\n⚠️ Не доставлено: " + failed,
+      mainKeyboardFor(BOT_OWNER_ID));
+  } catch (error) {
+    console.error("Global broadcast failed:", String((error as Error)?.message ?? error).slice(0, 250));
+    await show(sourceChatId,
+      "⚠️ Рассылка остановилась из-за технической ошибки.\n\nУже доставлено: " + sent + "\nНе доставлено: " + failed + "\nПоследний обработанный ID: " + lastId,
+      mainKeyboardFor(BOT_OWNER_ID)).catch(() => null);
+  }
+}
 function pick(chars: string) { return chars[Math.floor(Math.random() * chars.length)]; }
 function randomTail(length: number, chars: string) {
   let out = "";
@@ -598,7 +665,7 @@ async function profileScreen(userId: number, chatId: number) {
     [{ text: "👥 Мои рефералы", callback_data: "menu:referrals" }],
     [{ text: "🏆 Рейтинг недели", callback_data: "menu:leaderboard" }],
     [{ text: "🎟 Промокоды", callback_data: "promo:menu" }],
-    ...(userId === BOT_OWNER_ID ? [[{ text: "➕ Создать промокод", callback_data: "admin:promo:create" }]] : []),
+    ...(userId === BOT_OWNER_ID ? [[{ text: "📢 Глобальное сообщение", callback_data: "admin:broadcast" }], [{ text: "➕ Создать промокод", callback_data: "admin:promo:create" }]] : []),
     ...backMain,
   ]});
 }
@@ -1131,7 +1198,26 @@ async function handleMessage(message: any) {
     return;
   }
   try {
-    if (session.state === "await_admin_premium_user_id") {
+    if (session.state === "await_admin_broadcast_message") {
+      if (userId !== BOT_OWNER_ID || message.chat.type !== "private") {
+        await clearSession(userId);
+        await show(chatId, "⛔ Нет доступа.", mainKeyboardFor(userId));
+        return;
+      }
+      if (!message.message_id) {
+        await show(chatId, "Не удалось прочитать сообщение. Отправь текст или медиа ещё раз.", {
+          inline_keyboard: [[{ text: "Отмена", callback_data: "admin:broadcast:cancel" }], ...backMain],
+        });
+        return;
+      }
+      await clearSession(userId);
+      EdgeRuntime.waitUntil(runBroadcastBatch({
+        source_chat_id: chatId, source_message_id: message.message_id, last_id: 0, sent: 0, failed: 0,
+      }));
+      await show(chatId, "🚀 Глобальная рассылка запущена!\n\nСообщение отправляется пользователям бота. Я пришлю итоговую статистику после завершения.", mainKeyboardFor(userId));
+      return;
+    }
+    else if (session.state === "await_admin_premium_user_id") {
       const targetId = Number(text);
       if (!/^\d+$/.test(text) || !Number.isSafeInteger(targetId) || targetId <= 0) {
         await show(chatId, "Введи корректный числовой ID профиля.", { inline_keyboard: [[{ text: "Отмена", callback_data: "admin:cancel" }], ...backMain] });
@@ -1294,6 +1380,23 @@ async function handleCallback(callback: any) {
     const requestedPage = Number(data.slice("admin:users:".length));
     const page = Number.isSafeInteger(requestedPage) && requestedPage >= 0 ? requestedPage : 0;
     await showAdminUsers(userId, chatId, page);
+    return;
+  }
+  if (data === "admin:broadcast") {
+    if (userId !== BOT_OWNER_ID) {
+      await telegram("answerCallbackQuery", { callback_query_id: callback.id, text: "Нет доступа", show_alert: true }).catch(() => null);
+      return;
+    }
+    await setSession(userId, "await_admin_broadcast_message");
+    await editScreen(chatId, messageId,
+      "📢 ГЛОБАЛЬНОЕ СООБЩЕНИЕ\n━━━━━━━━━━━━━━\n\nОтправь одним сообщением текст, фото, видео или другой материал — я скопирую его всем пользователям бота.\n\nДля отмены нажми кнопку ниже.",
+      { inline_keyboard: [[{ text: "✖ Отменить рассылку", callback_data: "admin:broadcast:cancel" }], ...backMain] });
+    return;
+  }
+  if (data === "admin:broadcast:cancel") {
+    if (userId !== BOT_OWNER_ID) return;
+    await clearSession(userId);
+    await editScreen(chatId, messageId, "Рассылка отменена. Ничего не отправлено.", { inline_keyboard: [[{ text: "⬅️ В профиль", callback_data: "menu:profile" }], ...backMain] });
     return;
   }
   if (data === "admin:promo:create") {
@@ -1516,6 +1619,10 @@ Deno.serve(async (req: Request) => {
 
   try {
     const update = await req.json();
+    if (update.__broadcast_worker === true) {
+      EdgeRuntime.waitUntil(runBroadcastBatch(update));
+      return Response.json({ ok: true, queued: true });
+    }
     if (update.pre_checkout_query) await handlePreCheckout(update.pre_checkout_query);
     else if (update.message) await handleMessage(update.message);
     else if (update.callback_query) await handleCallback(update.callback_query);

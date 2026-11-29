@@ -42,6 +42,7 @@ const searchKeyboard = { inline_keyboard: [
   [{ text: "5 букв", callback_data: "mode:five" }, { text: "6 букв", callback_data: "mode:six" }],
   [{ text: "По маске", callback_data: "mode:mask" }, { text: "По слову", callback_data: "mode:word" }],
   [{ text: "Ловушка", callback_data: "mode:trap" }, { text: "Настройки", callback_data: "menu:settings" }],
+  [{ text: "💎 Оценить редкость ника", callback_data: "rarity:check" }],
   ...backMain,
 ]};
 
@@ -475,6 +476,65 @@ function randomTail(length: number, chars: string) {
 }
 function unique(items: string[]) { return [...new Set(items)]; }
 
+function calculateUsernameRarity(input: string) {
+  const username = input.toLowerCase();
+  const commonWords = new Set([
+    "admin", "angel", "apple", "baby", "black", "blue", "boss", "crypto", "dark",
+    "dream", "elite", "fire", "game", "ghost", "gold", "happy", "king", "love",
+    "moon", "music", "nova", "official", "pro", "queen", "real", "star", "storm",
+    "super", "vip", "wave", "world", "zero",
+  ]);
+  let score = 45;
+  const reasons: string[] = [];
+  if (username.length <= 5) { score += 25; reasons.push("очень короткий ник"); }
+  else if (username.length === 6) { score += 20; reasons.push("короткий ник"); }
+  else if (username.length === 7) { score += 14; reasons.push("компактная длина"); }
+  else if (username.length === 8) { score += 9; reasons.push("умеренная длина"); }
+  else if (username.length <= 10) { score += 4; reasons.push("удобная длина"); }
+  else if (username.length > 14) { score -= 8; reasons.push("длинная комбинация"); }
+
+  if (/^[a-z]+$/.test(username)) { score += 8; reasons.push("только буквы"); }
+  if (/\d/.test(username)) { score -= 9; reasons.push("есть цифры"); }
+  if (/_/.test(username)) { score -= 12; reasons.push("есть подчёркивание"); }
+  if (/(.)\1\1/.test(username)) { score -= 6; reasons.push("есть тройные повторы"); }
+  else if (/(.)\1/.test(username)) { score -= 2; reasons.push("есть повтор символа"); }
+
+  const letters = username.replace(/[^a-z]/g, "");
+  const vowels = (letters.match(/[aeiou]/g) ?? []).length;
+  const vowelRatio = letters.length ? vowels / letters.length : 0;
+  const hasHardCluster = /[bcdfghjklmnpqrstvwxyz]{4,}/.test(letters) || /[aeiou]{3,}/.test(letters);
+  if (letters.length >= 4 && vowelRatio >= 0.2 && vowelRatio <= 0.6 && !hasHardCluster) {
+    score += 8;
+    reasons.push("легко произносится");
+  } else if (letters.length >= 4 && hasHardCluster) {
+    score -= 5;
+    reasons.push("сложно произнести");
+  }
+
+  if (commonWords.has(username)) {
+    score += 12;
+    reasons.push("узнаваемое словарное слово");
+  }
+  if (username.length >= 5 && username === [...username].reverse().join("")) {
+    score += 5;
+    reasons.push("палиндром");
+  }
+
+  score = Math.max(1, Math.min(100, Math.round(score)));
+  const category = score >= 90 ? "Экстремально редкий"
+    : score >= 80 ? "Очень редкий"
+    : score >= 65 ? "Редкий"
+    : score >= 50 ? "Выше среднего"
+    : score >= 35 ? "Обычный"
+    : "Сложная комбинация";
+  return {
+    score,
+    category,
+    reasons: reasons.slice(0, 4),
+    note: "Оценка основана на длине и структуре символов. Это не проверка рыночной стоимости и не гарантия доступности.",
+  };
+}
+
 function generateReadable(length: number): string {
   const consonants = "bcdfghjklmnpqrstvwxz", vowels = "aeiou";
   let value = pick("abcdefghijklmnopqrstuvwxyz");
@@ -725,7 +785,7 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
     return;
   }
   const username = checked[0];
-  const score = Math.min(10, Math.max(5, 6 + (/[0-9]/.test(username) ? 0 : 1) + (username.length <= 6 ? 1 : 0)));
+  const rarity = calculateUsernameRarity(username);
   const keyboard: any[] = [[
     { text: "@" + username, url: "https://t.me/" + username },
     { text: "⭐ В избранное", callback_data: "fav:add:" + username },
@@ -733,7 +793,9 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
   keyboard.push([{ text: "🔄 Найти ещё", callback_data: againCallback }], [{ text: "🔎 В меню поиска", callback_data: "menu:search" }], ...backMain);
   await show(chatId,
     "✅ НАЙДЕН ОДИН КАНДИДАТ\n━━━━━━━━━━━━━━\n\n" +
-    "🟢 @" + username + " · " + username.length + " симв. · оценка " + score + "/10" +
+    "🟢 @" + username + " · " + username.length + " симв." +
+    "\n💎 Редкость · " + rarity.score + "/100 — " + rarity.category +
+    "\n📌 " + rarity.reasons.join(" · ") +
     "\n\n✅ Telegram подтвердил, что имя свободно на момент проверки. Доступность может измениться, поэтому попробуй сразу установить его в Telegram.\n\n" +
     remaining,
     { inline_keyboard: keyboard }
@@ -1669,7 +1731,32 @@ async function handleMessage(message: any) {
       return;
     }
     else if (session.state === "await_trap_username") {
-      await createTrapFromInput(userId, chatId, text);
+      if (session.payload?.purpose === "rarity") {
+        const username = text.replace(/^https?:\/\/t\.me\//i, "").replace(/^@/, "").replace(/\/$/, "").toLowerCase();
+        if (!/^[a-z][a-z0-9_]{4,31}$/.test(username)) {
+          await show(chatId, "❌ Неверный формат. Введи ник длиной 5–32 символа: латинские буквы, цифры и _. Например @username.", {
+            inline_keyboard: [[{ text: "Отмена", callback_data: "menu:search" }], ...backMain],
+          });
+          return;
+        }
+        await clearSession(userId);
+        const rating = calculateUsernameRarity(username);
+        await show(chatId,
+          "💎 РЕЙТИНГ РЕДКОСТИ НИКА\n━━━━━━━━━━━━━━\n\n" +
+          "🔎 @" + username + "\n" +
+          "⭐ Оценка · " + rating.score + "/100\n" +
+          "🏷 Категория · " + rating.category + "\n\n" +
+          "📊 Почему такая оценка:\n" + rating.reasons.map((reason: string) => "• " + reason).join("\n") +
+          "\n\nℹ️ " + rating.note,
+          { inline_keyboard: [
+            [{ text: "🔗 Открыть ник", url: "https://t.me/" + username }],
+            [{ text: "💎 Оценить другой ник", callback_data: "rarity:check" }],
+            [{ text: "⬅️ К поиску", callback_data: "menu:search" }],
+            ...backMain,
+          ] });
+      } else {
+        await createTrapFromInput(userId, chatId, text);
+      }
     }
     else if (session.state === "await_premium_days") {
       const days = Number(text);
@@ -1907,6 +1994,13 @@ async function handleCallback(callback: any) {
     return;
   }
 
+  if (data === "rarity:check") {
+    await setSession(userId, "await_trap_username", { purpose: "rarity" });
+    await editScreen(chatId, messageId,
+      "💎 ОЦЕНКА РЕДКОСТИ НИКА\n━━━━━━━━━━━━━━\n\nОтправь Telegram-ник с @ или без него. Например: @username\n\nЯ оценю длину, читаемость и структуру символов. Проверка не показывает рыночную цену и не проверяет доступность.",
+      { inline_keyboard: [[{ text: "Отмена", callback_data: "menu:search" }], ...backMain] });
+    return;
+  }
   if (data === "trap:add") {
     await setSession(userId, "await_trap_username");
     await editScreen(chatId, messageId, "📝 Какой ник ловим?\n━━━━━━━━━━━━━━\n\n✍️ Отправь юзернейм с @ или без — только английские буквы, цифры и _.", {

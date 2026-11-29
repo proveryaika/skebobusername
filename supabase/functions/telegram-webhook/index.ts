@@ -482,6 +482,38 @@ async function grantPremiumMinutes(targetUserId: number, minutes: number) {
   return until;
 }
 
+async function notifyOwnerPromoAttempt(user: any, code: string, status: string, details: { durationMinutes?: number; premiumUntil?: string } = {}) {
+  const name = [user?.first_name, user?.last_name].filter(Boolean).join(" ") || "Не указано";
+  const username = user?.username ? "@" + user.username : "не указан";
+  const statusLabels: Record<string, string> = {
+    ok: "✅ УСПЕШНО АКТИВИРОВАН",
+    not_found: "❌ ПРОМОКОД НЕ НАЙДЕН ИЛИ ОТКЛЮЧЁН",
+    already_used: "⚠️ ПОЛЬЗОВАТЕЛЬ УЖЕ АКТИВИРОВАЛ ЭТОТ КОД",
+    exhausted: "⚠️ ЛИМИТ АКТИВАЦИЙ ИСЧЕРПАН",
+    invalid_format: "⚠️ НЕВЕРНЫЙ ФОРМАТ ПРОМОКОДА",
+    error: "❌ ОШИБКА ПРИ ОБРАБОТКЕ",
+  };
+  const duration = Number(details.durationMinutes ?? 0);
+  const durationLabel = duration > 0
+    ? (duration % 1440 === 0 ? (duration / 1440) + " дн." : duration + " мин.")
+    : "не начислен";
+  const lines = [
+    "🎟 ПОПЫТКА ВВОДА ПРОМОКОДА",
+    "━━━━━━━━━━━━━━━━━━",
+    "👤 Имя: " + name,
+    "🔗 Username: " + username,
+    "🆔 Telegram ID: " + String(user?.id ?? "неизвестен"),
+    "🎫 Промокод: " + code,
+    "📌 Результат: " + (statusLabels[status] ?? status),
+    "👑 Premium начислено: " + durationLabel,
+    "🕒 Время: " + new Date().toLocaleString("ru-RU", { timeZone: "Europe/Moscow" }),
+  ];
+  if (details.premiumUntil) lines.push("📅 Premium действует до: " + new Date(details.premiumUntil).toLocaleString("ru-RU", { timeZone: "Europe/Moscow" }));
+  await show(BOT_OWNER_ID, lines.join("\n"), mainKeyboardFor(BOT_OWNER_ID)).catch((error) => {
+    console.error("Could not notify owner about promo attempt:", String((error as Error)?.message ?? error).slice(0, 180));
+  });
+}
+
 async function handleStart(message: any) {
   const user = message.from;
   const chatId = message.chat.id;
@@ -1300,12 +1332,17 @@ async function handleMessage(message: any) {
     else if (session.state === "await_promo_redeem_code") {
       const code = text.toUpperCase();
       if (!/^[A-Z0-9_-]{3,32}$/.test(code)) {
+        await notifyOwnerPromoAttempt(message.from, code.slice(0, 64) || "(пустое значение)", "invalid_format");
         await show(chatId, "Промокод должен содержать 3–32 символа: латинские буквы, цифры, _ или -.", { inline_keyboard: [[{ text: "🎟 Ввести ещё раз", callback_data: "promo:redeem" }], ...backMain] });
         return;
       }
       const result = await db("rpc/redeem_promo_code", "POST", { p_code: code, p_telegram_id: userId });
       await clearSession(userId);
       const status = result?.status;
+      await notifyOwnerPromoAttempt(message.from, code, status ?? "error", {
+        durationMinutes: status === "ok" ? Number(result.duration_minutes) : 0,
+        premiumUntil: status === "ok" ? String(result.premium_until ?? "") : undefined,
+      });
       if (status === "ok") {
         const duration = Number(result.duration_minutes);
         const durationLabel = duration % 1440 === 0 ? (duration / 1440) + " дн." : duration + " мин.";

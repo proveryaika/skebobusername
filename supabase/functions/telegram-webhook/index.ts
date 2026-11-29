@@ -822,10 +822,10 @@ async function findFreeUsername(candidates: string[]): Promise<string | null> {
     const newlyUnavailable: string[] = [];
     let found: string | null = null;
     let attempts = 0;
-    // Eight checks with a five-second gap are intentionally conservative.
+    // Four checks with a ten-second gap reduce sustained MTProto request pressure.
     for (const username of validCandidates) {
       if (cachedUnavailable.has(username)) continue;
-      if (attempts >= 8) break;
+      if (attempts >= 4) break;
       attempts++;
       try {
         const available = await tg.call({ _: "account.checkUsername", username });
@@ -839,12 +839,12 @@ async function findFreeUsername(candidates: string[]): Promise<string | null> {
         if (!/USERNAME_(?:INVALID|OCCUPIED|PURCHASE_AVAILABLE)/.test(message)) throw error;
         newlyUnavailable.push(username);
       }
-      if (attempts < 8) await new Promise((resolve) => setTimeout(resolve, 5000));
+      if (attempts < 4) await new Promise((resolve) => setTimeout(resolve, 10000));
     }
 
     if (newlyUnavailable.length) {
       try {
-        const expiresAt = new Date(Date.now() + 3 * 60 * 1000).toISOString();
+        const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
         await db("username_check_cache?on_conflict=username", "POST", newlyUnavailable.map((username) => ({
           username, checked_at: new Date().toISOString(), expires_at: expiresAt,
         })));
@@ -908,9 +908,12 @@ async function executeQueuedSearch(userId: number, chatId: number, mode: string,
       // so retrying after Telegram's cooldown will not charge the user twice.
       throw new Error("QUEUE_FLOOD_WAIT_" + waitSeconds);
     }
+    if (/TIMEOUT|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EPIPE|NETWORK|CONNECTION.*(?:CLOSED|RESET|LOST)|temporarily unavailable|fetch failed|502|503|504/i.test(rawError)) {
+      throw new Error("QUEUE_TRANSIENT_RETRY:" + rawError.slice(0, 350));
+    }
     await show(chatId,
-      "⚠️ ПРОВЕРКА TELEGRAM НЕ УДАЛАСЬ\n\n" + rawError +
-      "\n\nЗапрос не потерян. Если ошибка временная, попробуй позже.",
+      "⚠️ ПРОВЕРКА TELEGRAM НЕ УДАЛАСЬ\\n\\n" + rawError +
+      "\\n\\nЗапрос не потерян. Если ошибка временная, попробуй позже.",
       { inline_keyboard: [[{ text: "🔄 Повторить", callback_data: againSearchCallback(mode, options.digits ?? false) }], ...backMain] }
     );
     return;
@@ -2583,6 +2586,23 @@ async function processNextQueuedUsernameSearch(): Promise<boolean> {
         ).catch(() => null);
         console.warn("Queued search paused by Telegram FloodWait", { jobId: job.id, waitSeconds });
         return false;
+      }
+      const transient = message.match(/^QUEUE_TRANSIENT_RETRY:(.*)$/s);
+      if (transient) {
+        const previousAttempt = Number(String(job.last_error ?? "").match(/TRANSIENT_RETRY_(\\d+)/)?.[1] ?? 0);
+        const attempt = previousAttempt + 1;
+        if (attempt <= 5) {
+          const delaySeconds = Math.min(15 * 60, 30 * (2 ** (attempt - 1)));
+          await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
+            status: "queued",
+            started_at: null,
+            next_attempt_at: new Date(Date.now() + delaySeconds * 1000).toISOString(),
+            last_error: "TRANSIENT_RETRY_" + attempt + ": " + transient[1].slice(0, 350),
+          });
+          await show(Number(job.chat_id), "⚠️ Временная ошибка соединения. Поиск сохранён в очереди; повторю автоматически через " + delaySeconds + " сек. Попытка " + attempt + " из 5.", { inline_keyboard: [...backMain] }).catch(() => null);
+          console.warn("Queued search deferred after transient error", { jobId: job.id, attempt, delaySeconds });
+          return false;
+        }
       }
       await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
         status: "failed",

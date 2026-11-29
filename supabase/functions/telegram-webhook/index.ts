@@ -1384,7 +1384,7 @@ async function handleMessage(message: any) {
       await show(targetId, "👑 Владелец бота выдал вам " + (granted.premium_type === "vip" ? "Premium VIP" : "Premium Classic") + " на " + durationLabel + "!\n" + (granted.premium_type === "vip" ? "Безлимитные запросы." : "Лимит — 100 запросов в сутки.") + "\n📅 Действует до: " + new Date(until).toLocaleString("ru-RU"), mainKeyboardFor(targetId)).catch((error) => {
         console.error("Could not notify user about owner-granted Premium:", String((error as Error)?.message ?? error).slice(0, 180));
       });
-      await show(chatId, "✅ Premium выдан!\n\n🆔 ID профиля · " + targetId + "\n⏱ Добавлено · " + durationLabel + "\n👑 Действует до · " + new Date(until).toLocaleString("ru-RU"), {
+      await show(chatId, "✅ " + (granted.premium_type === "vip" ? "Premium VIP" : "Premium Classic") + " выдан!\n\n🆔 ID профиля · " + targetId + "\n⏱ Добавлено · " + durationLabel + "\n👑 Действует до · " + new Date(until).toLocaleString("ru-RU"), {
         inline_keyboard: [[{ text: "Выдать ещё", callback_data: "admin:premium" }], ...backMain],
       });
       return;

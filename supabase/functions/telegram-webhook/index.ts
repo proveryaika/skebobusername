@@ -601,7 +601,8 @@ async function findFreeUsername(candidates: string[]): Promise<string | null> {
       await saveMtprotoState("disconnected", null);
       throw new Error("Подключённый Telegram-аккаунт не совпадает с аккаунтом владельца. Повтори /mtlogin.");
     }
-    for (const username of candidates.slice(0, 240)) {
+    // Keep requests to the owner's MTProto account deliberately slow to avoid Telegram FLOOD_WAIT.
+    for (const username of candidates.slice(0, 60)) {
       if (!/^[a-z][a-z0-9_]{4,31}$/.test(username)) continue;
       try {
         const available = await tg.call({ _: "account.checkUsername", username });
@@ -610,7 +611,7 @@ async function findFreeUsername(candidates: string[]): Promise<string | null> {
         const message = String((error as Error)?.message ?? error);
         if (!/USERNAME_(?:INVALID|OCCUPIED|PURCHASE_AVAILABLE)/.test(message)) throw error;
       }
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await new Promise((resolve) => setTimeout(resolve, 1000));
     }
     return null;
   } finally {
@@ -656,10 +657,18 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
     if (found) checked.push(found);
   } catch (error) {
     await clearSession(userId);
+    const rawError = String((error as Error)?.message ?? error);
+    const floodWait = rawError.match(/FLOOD_WAIT_(\\d+)/i);
+    const waitSeconds = floodWait ? Number(floodWait[1]) : 0;
+    const userError = waitSeconds > 0
+      ? "Telegram временно ограничил проверки. Подожди " + waitSeconds + " сек. (примерно " + Math.ceil(waitSeconds / 60) + " мин.) и только потом повтори поиск. Не нажимай «Повторить» несколько раз подряд."
+      : rawError;
     await show(chatId,
       "⚠️ ПРОВЕРКА TELEGRAM НЕ УДАЛАСЬ\n\n" +
-      (error as Error).message +
-      "\n\nПубличная проверка не гарантирует доступность имени. Проверь настройки и попробуй позже.",
+      userError +
+      (waitSeconds > 0
+        ? "\\n\\nМы снизили скорость проверок, чтобы реже получать такие ограничения."
+        : "\\n\\nПубличная проверка не гарантирует доступность имени. Попробуй позже."),
       { inline_keyboard: [[{ text: "🔄 Повторить", callback_data: againSearchCallback(mode, options.digits ?? false) }], ...backMain] }
     );
     return;

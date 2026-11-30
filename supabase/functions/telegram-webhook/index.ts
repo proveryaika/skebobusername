@@ -2739,13 +2739,18 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
     const position = Array.isArray(queued) && job
       ? Math.max(1, queued.findIndex((item: any) => Number(item.id) === Number(job.id)) + 1)
       : 1;
-    await show(chatId,
+    const queueMessage = await show(chatId,
       "📥 ПОИСК ДОБАВЛЕН В ОЧЕРЕДЬ\n━━━━━━━━━━━━━━\n\n" +
       "⏳ Перед тобой запросов: " + (position - 1) + "\n" +
       "🔢 Твоя позиция: " + position + "\n\n" +
-      "Поиски выполняются строго по одному. Когда очередь дойдёт до тебя, бот автоматически начнёт проверку и пришлёт результат.",
+      "🔄 Позиция обновляется автоматически примерно раз в 30 секунд. Поиски выполняются по одному.",
       { inline_keyboard: [[{ text: "🔎 В меню поиска", callback_data: "menu:search" }], ...backMain] }
     );
+    if (job?.id && queueMessage?.message_id) {
+      await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
+        options: { ...options, progress_message_id: Number(queueMessage.message_id) },
+      });
+    }
   } catch (error) {
     const message = String((error as Error)?.message ?? error);
     if (message.includes("username_search_jobs_one_active_per_user") || message.includes("duplicate key")) {
@@ -2754,6 +2759,23 @@ async function runSearch(userId: number, chatId: number, mode: string, options: 
     }
     console.error("Could not enqueue username search:", message.slice(0, 220));
     await show(chatId, "⚠️ Не получилось добавить поиск в очередь. Попробуй ещё раз чуть позже.", { inline_keyboard: [...backMain] });
+  }
+}
+
+async function refreshQueuePositions(): Promise<void> {
+  const rows = await db("rpc/get_username_search_queue_positions", "POST", {}).catch(() => []);
+  for (const row of Array.isArray(rows) ? rows : []) {
+    const messageId = Number(row.progress_message_id ?? 0);
+    if (!messageId) continue;
+    const position = Number(row.position ?? 0);
+    const total = Number(row.total ?? 0);
+    const text = position === 1
+      ? "🔎 ТВОЯ ОЧЕРЕДЬ СЛЕДУЮЩАЯ\n━━━━━━━━━━━━━━\n\n⏳ Запрос ожидает запуска проверки Telegram.\n\n📊 Всего активных запросов: " + total + "\n🔄 Обновление автоматически примерно раз в 30 секунд."
+      : "📥 ПОИСК В ОЧЕРЕДИ\n━━━━━━━━━━━━━━\n\n⏳ Перед тобой запросов: " + (position - 1) + "\n🔢 Твоя позиция: " + position + "\n📊 Всего активных запросов: " + total + "\n\n🔄 Позиция обновляется автоматически примерно раз в 30 секунд.";
+    await telegram("editMessageText", {
+      chat_id: Number(row.chat_id), message_id: messageId, text,
+      reply_markup: { inline_keyboard: [[{ text: "🔎 В меню поиска", callback_data: "menu:search" }], ...backMain] },
+    }).catch(() => null);
   }
 }
 
@@ -2880,6 +2902,7 @@ Deno.serve(async (req: Request) => {
     const verified = await db("rpc/verify_username_queue_worker_token", "POST", { p_token: token }).catch(() => false);
     if (verified !== true) return new Response("Unauthorized", { status: 401 });
     EdgeRuntime.waitUntil((async () => {
+      await refreshQueuePositions().catch((error) => console.warn("Queue position refresh failed:", String(error).slice(0, 160)));
       const processed = await processNextQueuedUsernameSearch();
       if (processed) {
         await fetch(SUPABASE_URL + "/functions/v1/telegram-webhook?queue_worker=1", {

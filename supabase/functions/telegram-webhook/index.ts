@@ -266,6 +266,14 @@ async function decryptMtprotoPayload(ciphertext: string): Promise<Record<string,
   const clear = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, encrypted);
   return JSON.parse(new TextDecoder().decode(clear));
 }
+async function deleteSensitiveTelegramMessage(chatId: number, messageId: number): Promise<boolean> {
+  try {
+    await telegram("deleteMessage", { chat_id: chatId, message_id: messageId });
+    return true;
+  } catch {
+    return false;
+  }
+}
 async function getUserMtprotoState(telegramId: number): Promise<any | null> {
   const rows = await db("telegram_mtproto_user_sessions?select=telegram_id,auth_stage,session_ciphertext,updated_at,failed_password_attempts,password_blocked_until&telegram_id=eq." + telegramId + "&limit=1");
   return Array.isArray(rows) && rows.length ? rows[0] : null;
@@ -1816,7 +1824,11 @@ async function handleMessage(message: any) {
   if (message.chat.type === "private") {
     const botSession = await getSession(userId);
     if (botSession?.state === "await_mtlogin_password") {
-      if (message.message_id) await telegram("deleteMessage", { chat_id: chatId, message_id: message.message_id }).catch(() => null);
+      if (message.message_id && !(await deleteSensitiveTelegramMessage(chatId, message.message_id))) {
+        await clearSession(userId);
+        await show(chatId, "⚠️ Не удалось удалить сообщение с паролем. Я не буду его проверять. Подключение отменено — попробуй ещё раз позже.", mainKeyboardFor(userId));
+        return;
+      }
       const configured = MTLOGIN_PASSWORD;
       const a = new TextEncoder().encode(text);
       const b = new TextEncoder().encode(configured);
@@ -1845,7 +1857,11 @@ async function handleMessage(message: any) {
     }
     const mtState = await getUserMtprotoState(userId);
     if (mtState?.auth_stage === "await_qr_password") {
-      if (message.message_id) await telegram("deleteMessage", { chat_id: chatId, message_id: message.message_id }).catch(() => null);
+      if (message.message_id && !(await deleteSensitiveTelegramMessage(chatId, message.message_id))) {
+        await saveUserMtprotoState(userId, "disconnected", null);
+        await show(chatId, "⚠️ Не удалось удалить сообщение. Пароль 2FA не был обработан, подключение отменено. Отзови QR-вход в Telegram → Настройки → Устройства, если он уже подтверждён.", mainKeyboardFor(userId));
+        return;
+      }
       await handleUserMtprotoAuthMessage(chatId, text, mtState, userId);
       return;
     }

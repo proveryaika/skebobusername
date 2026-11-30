@@ -940,11 +940,23 @@ async function sendPublicUsernameFallback(job: any): Promise<{ message: string; 
   }
 }
 
-async function executeQueuedSearch(userId: number, chatId: number, mode: string, options: { digits?: boolean; query?: string; public_fallback_candidates?: string[] } = {}, jobId?: number, savedQuota?: any) {
+async function executeQueuedSearch(userId: number, chatId: number, mode: string, options: { digits?: boolean; query?: string; public_fallback_candidates?: string[]; search_candidates?: string[]; search_offset?: number } = {}, jobId?: number, savedQuota?: any) {
   const savedCandidates = Array.isArray(options.public_fallback_candidates)
     ? unique(options.public_fallback_candidates.filter((username) => /^[a-z][a-z0-9_]{4,31}$/.test(username)))
     : [];
-  const candidates = savedCandidates.length ? savedCandidates : await generateSearchCandidates(userId, mode, options);
+  const persistedCandidates = Array.isArray(options.search_candidates)
+    ? unique(options.search_candidates.filter((username) => /^[a-z][a-z0-9_]{4,31}$/.test(username)))
+    : [];
+  const candidates = persistedCandidates.length
+    ? persistedCandidates
+    : savedCandidates.length ? savedCandidates : await generateSearchCandidates(userId, mode, options);
+  const searchOffset = Math.max(0, Math.min(candidates.length, Number(options.search_offset ?? 0)));
+  const batch = candidates.slice(searchOffset, searchOffset + 4);
+  if (jobId && !persistedCandidates.length) {
+    await db("username_search_jobs?id=eq." + encodeURIComponent(String(jobId)), "PATCH", {
+      options: { ...options, search_candidates: candidates, search_offset: searchOffset },
+    });
+  }
 
   let quota = savedQuota ?? await db("rpc/consume_daily_search", "POST", {
     p_telegram_id: userId, p_mode: mode, p_include_digits: options.digits ?? null,
@@ -960,13 +972,22 @@ async function executeQueuedSearch(userId: number, chatId: number, mode: string,
     return;
   }
 
-  await show(chatId, "🔎 Проверяю варианты через официальный метод Telegram…", {
-    inline_keyboard: [[{ text: "Отмена", callback_data: "menu:search" }], ...backMain],
-  });
+  if (searchOffset === 0) {
+    await show(chatId, "🔎 Проверяю варианты через официальный метод Telegram…", {
+      inline_keyboard: [[{ text: "Отмена", callback_data: "menu:search" }], ...backMain],
+    });
+  }
   const checked: string[] = [];
   try {
-    const found = await findFreeUsername(candidates);
+    const found = await findFreeUsername(batch);
     if (found) checked.push(found);
+    else if (searchOffset + batch.length < candidates.length) {
+      const nextOffset = searchOffset + batch.length;
+      await db("username_search_jobs?id=eq." + encodeURIComponent(String(jobId)), "PATCH", {
+        options: { ...options, search_candidates: candidates, search_offset: nextOffset },
+      });
+      throw new Error("QUEUE_SEARCH_CONTINUE:" + nextOffset);
+    }
   } catch (error) {
     await clearSession(userId);
     const rawError = String((error as Error)?.message ?? error);
@@ -2612,27 +2633,13 @@ async function processNextQueuedUsernameSearch(): Promise<boolean> {
     if (cooldownSeconds > 0) {
       let lastError = String(job.last_error ?? "");
       if (!lastError.startsWith("PUBLIC_FALLBACK_DONE")) {
-        try {
-          const publicResult = await sendPublicUsernameFallback(job);
-          await show(Number(job.chat_id), publicResult.message, { inline_keyboard: [
-            ...((publicResult.message.includes("🟡 @") ? publicResult.message.split("\n").filter((line: string) => line.startsWith("🟡 @")).map((line: string) => [{ text: line.replace("🟡 @", "@"), url: "https://t.me/" + line.replace("🟡 @", "") }]) : [])),
-            [{ text: "🔎 В меню поиска", callback_data: "menu:search" }],
-            ...backMain,
-          ] }).catch(() => null);
-          if (publicResult.candidates.length) {
-            await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
-              options: { ...(job.options && typeof job.options === "object" ? job.options : {}), public_fallback_candidates: publicResult.candidates },
-            });
-          }
-          lastError = "PUBLIC_FALLBACK_DONE";
-        } catch (error) {
-          lastError = "PUBLIC_FALLBACK_DONE: " + String((error as Error)?.message ?? error).slice(0, 180);
-          await show(Number(job.chat_id),
-            "🧪 Дополнительный публичный источник сейчас недоступен. Твой официальный поиск через Telegram сохранён в очереди и продолжится после окончания ограничения.",
-            { inline_keyboard: [...backMain] }
-          ).catch(() => null);
-          console.warn("Public username fallback failed:", String((error as Error)?.message ?? error).slice(0, 180));
-        }
+        // Do not call the former third-party provider: it consistently returned HTTP 402.
+        // Keep the original generated search intact for official Telegram verification.
+        lastError = "PUBLIC_FALLBACK_DONE: unreliable_provider_disabled";
+        await show(Number(job.chat_id),
+          "⏳ Telegram временно ограничил проверки. Поиск сохранён и продолжится автоматически после снятия ограничения.",
+          { inline_keyboard: [...backMain] }
+        ).catch(() => null);
       }
       await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
         status: "queued",
@@ -2664,6 +2671,17 @@ async function processNextQueuedUsernameSearch(): Promise<boolean> {
       });
     } catch (error) {
       const message = String((error as Error)?.message ?? error).slice(0, 500);
+      const continueSearch = message.match(/^QUEUE_SEARCH_CONTINUE:(\d+)$/);
+      if (continueSearch) {
+        await db("username_search_jobs?id=eq." + encodeURIComponent(String(job.id)), "PATCH", {
+          status: "queued",
+          started_at: null,
+          next_attempt_at: new Date(Date.now() + 10000).toISOString(),
+          last_error: "SEARCH_PROGRESS_" + continueSearch[1],
+        });
+        console.info("Queued username search continues with next candidate batch", { jobId: job.id, offset: Number(continueSearch[1]) });
+        return true;
+      }
       const floodWait = message.match(/QUEUE_FLOOD_WAIT_(\d+)/i);
       const waitSeconds = floodWait ? Number(floodWait[1]) : 0;
       if (waitSeconds > 0) {

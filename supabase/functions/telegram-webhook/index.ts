@@ -53,7 +53,6 @@ const searchKeyboard = { inline_keyboard: [
 
 async function telegram(method: string, body: Record<string, unknown>) {
   let response: Response | null = null;
-  let lastTransportError: unknown = null;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       response = await fetch("https://api.telegram.org/bot" + BOT_TOKEN + "/" + method, {
@@ -62,7 +61,6 @@ async function telegram(method: string, body: Record<string, unknown>) {
       if (response.status < 500 && response.status !== 429) break;
       if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
     } catch (error) {
-      lastTransportError = error;
       if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
     }
   }

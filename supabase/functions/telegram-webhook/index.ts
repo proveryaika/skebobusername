@@ -877,6 +877,17 @@ async function findFreeUsername(candidates: string[], telegramId: number): Promi
       try {
         const available = await tg.call({ _: "account.checkUsername", username });
         if (available === true) {
+          // Require a second independent Telegram check before reporting a free name.
+          // If resolveUsername returns a peer, the username already resolves to an account/channel.
+          // USERNAME_NOT_OCCUPIED is the expected confirmation that no public peer exists.
+          try {
+            await tg.call({ _: "contacts.resolveUsername", username });
+            newlyUnavailable.push(username);
+            continue;
+          } catch (resolveError) {
+            const resolveMessage = String((resolveError as Error)?.message ?? resolveError);
+            if (!/USERNAME_NOT_OCCUPIED/.test(resolveMessage)) throw resolveError;
+          }
           found = username;
           break;
         }

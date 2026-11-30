@@ -934,14 +934,15 @@ function againSearchCallback(mode: string, digits: boolean): string {
 
 async function generateSearchCandidates(userId: number, mode: string, options: { digits?: boolean; query?: string } = {}): Promise<string[]> {
   const searchMode = await getSearchMode(userId);
+  // One queued turn checks exactly one username; each search is capped at 40 candidates.
   if (mode === "length_5") return searchMode === "readable" && !options.digits
-    ? unique(Array.from({ length: 240 }, () => generateReadable(5))) : generateByLength(5, options.digits ?? false, 240);
+    ? unique(Array.from({ length: 40 }, () => generateReadable(5))) : generateByLength(5, options.digits ?? false, 40);
   if (mode === "length_6") return searchMode === "readable" && !options.digits
-    ? unique(Array.from({ length: 240 }, () => generateReadable(6))) : generateByLength(6, options.digits ?? false, 240);
-  if (mode === "word") return generateFromWord(options.query ?? "", 240);
-  if (mode === "mask") return generateFromMask(options.query ?? "", 240);
+    ? unique(Array.from({ length: 40 }, () => generateReadable(6))) : generateByLength(6, options.digits ?? false, 40);
+  if (mode === "word") return generateFromWord(options.query ?? "", 40);
+  if (mode === "mask") return generateFromMask(options.query ?? "", 40);
   return searchMode === "readable"
-    ? unique(Array.from({ length: 60 }, () => generateReadable(6))) : generateTrap(240);
+    ? unique(Array.from({ length: 40 }, () => generateReadable(6))) : generateTrap(40);
 }
 
 async function sendPublicUsernameFallback(job: any): Promise<{ message: string; candidates: string[] }> {
@@ -1015,11 +1016,11 @@ async function executeQueuedSearch(userId: number, chatId: number, mode: string,
   const persistedCandidates = Array.isArray(options.search_candidates)
     ? unique(options.search_candidates.filter((username) => /^[a-z][a-z0-9_]{4,31}$/.test(username)))
     : [];
-  const candidates = persistedCandidates.length
+  const candidates = (persistedCandidates.length
     ? persistedCandidates
-    : savedCandidates.length ? savedCandidates : await generateSearchCandidates(userId, mode, options);
+    : savedCandidates.length ? savedCandidates : await generateSearchCandidates(userId, mode, options)).slice(0, 40);
   const searchOffset = Math.max(0, Math.min(candidates.length, Number(options.search_offset ?? 0)));
-  const batch = candidates.slice(searchOffset, searchOffset + 4);
+  const batch = candidates.slice(searchOffset, searchOffset + 1);
   if (jobId && !persistedCandidates.length) {
     await db("username_search_jobs?id=eq." + encodeURIComponent(String(jobId)), "PATCH", {
       options: { ...options, search_candidates: candidates, search_offset: searchOffset },
@@ -1054,7 +1055,7 @@ async function executeQueuedSearch(userId: number, chatId: number, mode: string,
       await db("username_search_jobs?id=eq." + encodeURIComponent(String(jobId)), "PATCH", {
         options: { ...options, search_candidates: candidates, search_offset: nextOffset },
       });
-      if (nextOffset % 20 === 0 || nextOffset === candidates.length) {
+      if (nextOffset % 5 === 0 || nextOffset === candidates.length) {
         await show(chatId,
           "🔎 Поиск продолжается автоматически. Проверено кандидатов: " + nextOffset + " из " + candidates.length + ". Следующая партия будет обработана очередью.",
           { inline_keyboard: [...backMain] }

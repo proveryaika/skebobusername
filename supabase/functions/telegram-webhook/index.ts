@@ -991,6 +991,7 @@ async function executeQueuedSearch(userId: number, chatId: number, mode: string,
   } catch (error) {
     await clearSession(userId);
     const rawError = String((error as Error)?.message ?? error);
+    if (rawError.startsWith("QUEUE_SEARCH_CONTINUE:")) throw error;
     const floodWait = rawError.match(/FLOOD_WAIT_(\d+)/i);
     const waitSeconds = floodWait ? Number(floodWait[1]) : 0;
     if (waitSeconds > 0) {

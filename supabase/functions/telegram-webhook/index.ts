@@ -11,6 +11,7 @@ const TONCENTER_API_KEY = Deno.env.get("TONCENTER_API_KEY") ?? "";
 const TELEGRAM_API_ID = Number(Deno.env.get("TELEGRAM_API_ID") ?? "0");
 const TELEGRAM_API_HASH = Deno.env.get("TELEGRAM_API_HASH") ?? "";
 const TELEGRAM_SESSION_ENCRYPTION_KEY = Deno.env.get("TELEGRAM_SESSION_ENCRYPTION_KEY") ?? "";
+const MTLOGIN_PASSWORD = Deno.env.get("MTLOGIN_PASSWORD") ?? "";
 const GRAM_RECEIVE_ADDRESS = "UQDVnyA5v_uLgb7lh_JRe5RfPVhj0MebqrRt0LdlJkavsQuP";
 
 const BOT_OWNER_ID = 8032877285;
@@ -156,7 +157,7 @@ async function sendQrPhoto(chatId: number, url: string, oldMessageId?: number) {
   if (oldMessageId) await telegram("deleteMessage", { chat_id: chatId, message_id: oldMessageId }).catch(() => null);
   return Number(data.result?.message_id ?? 0);
 }
-async function runMtprotoQrLogin(chatId: number) {
+async function runMtprotoQrLogin(chatId: number, telegramId: number) {
   const tg = newMtprotoClient();
   const controller = new AbortController();
   // Supabase Free background tasks have a 150s wall-clock ceiling; leave headroom for startup and cleanup.
@@ -167,7 +168,7 @@ async function runMtprotoQrLogin(chatId: number) {
     await tg.signInQr({
       abortSignal: controller.signal,
       onUrlUpdated: async (url: string, expires: Date) => {
-        const current = await getMtprotoState();
+        const current = await getUserMtprotoState(telegramId);
         if (current?.auth_stage === "disconnected") throw new Error("QR_LOGIN_CANCELLED");
         qrMessageId = await sendQrPhoto(chatId, url, qrMessageId || undefined);
         console.info("MTProto QR refreshed", { expiresAt: expires.toISOString() });
@@ -177,14 +178,14 @@ async function runMtprotoQrLogin(chatId: number) {
         await show(chatId, "📲 QR отсканирован. Telegram подтверждает вход…", { inline_keyboard: [[{ text: "Отмена", callback_data: "mtproto:cancel" }]] });
       },
       invalidPasswordCallback: async () => {
-        await saveMtprotoState("await_qr_password", await encryptMtprotoPayload({ qrPassword: null }));
+        await saveUserMtprotoState(telegramId, "await_qr_password", await encryptMtprotoPayload({ qrPassword: null }));
         await show(chatId, "❌ Telegram не принял пароль 2FA. Попробуй ввести пароль ещё раз в этом личном чате с ботом.", { inline_keyboard: [[{ text: "Отмена", callback_data: "mtproto:cancel" }]] });
       },
       password: async () => {
-        await saveMtprotoState("await_qr_password", await encryptMtprotoPayload({ qrPassword: null }));
+        await saveUserMtprotoState(telegramId, "await_qr_password", await encryptMtprotoPayload({ qrPassword: null }));
         await show(chatId, "🔐 QR подтверждён. У аккаунта включена двухэтапная защита — введи пароль 2FA в этом личном чате с ботом. Не присылай его сюда, в ChatGPT или кому-либо ещё.", { inline_keyboard: [[{ text: "Отмена", callback_data: "mtproto:cancel" }]] });
         while (Date.now() < deadline) {
-          const state = await getMtprotoState();
+          const state = await getUserMtprotoState(telegramId);
           if (state?.auth_stage !== "await_qr_password") throw new Error("QR_LOGIN_CANCELLED");
           if (state.session_ciphertext) {
             const payload = await decryptMtprotoPayload(state.session_ciphertext);
@@ -196,21 +197,21 @@ async function runMtprotoQrLogin(chatId: number) {
       },
     });
     console.info("MTProto QR authorization completed; persisting session");
-    const state = await getMtprotoState();
+    const state = await getUserMtprotoState(telegramId);
     if (state?.auth_stage === "disconnected") {
-      await show(chatId, "Подключение отменено. Повтори /mtlogin, если захочешь начать заново.", mainKeyboardFor(BOT_OWNER_ID));
+      await show(chatId, "Подключение отменено. Повтори /mtlogin, если захочешь начать заново.", mainKeyboardFor(telegramId));
       return;
     }
-    await finishMtprotoAuthorization(tg, chatId);
+    await finishUserMtprotoAuthorization(tg, chatId, telegramId);
   } catch (error) {
-    const state = await getMtprotoState().catch(() => null);
+    const state = await getUserMtprotoState(telegramId).catch(() => null);
     if (state?.auth_stage !== "authorized" && state?.auth_stage !== "disconnected") {
-      await saveMtprotoState("disconnected", null).catch(() => null);
+      await saveUserMtprotoState(telegramId, "disconnected", null).catch(() => null);
       const message = String((error as Error)?.message ?? error);
       const reason = message.includes("QR_LOGIN_TIMEOUT") || message.includes("AbortError") || message.includes("signal has been aborted")
         ? "Время ожидания QR истекло. Запусти /mtlogin ещё раз."
         : "Не удалось завершить QR-вход. Запусти /mtlogin ещё раз.";
-      await show(chatId, "⚠️ " + reason, mainKeyboardFor(BOT_OWNER_ID)).catch(() => null);
+      await show(chatId, "⚠️ " + reason, mainKeyboardFor(telegramId)).catch(() => null);
       console.error("MTProto QR login failed:", message.slice(0, 180));
     }
   } finally {
@@ -265,6 +266,15 @@ async function decryptMtprotoPayload(ciphertext: string): Promise<Record<string,
   const clear = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, encrypted);
   return JSON.parse(new TextDecoder().decode(clear));
 }
+async function getUserMtprotoState(telegramId: number): Promise<any | null> {
+  const rows = await db("telegram_mtproto_user_sessions?select=telegram_id,auth_stage,session_ciphertext,updated_at,failed_password_attempts,password_blocked_until&telegram_id=eq." + telegramId + "&limit=1");
+  return Array.isArray(rows) && rows.length ? rows[0] : null;
+}
+async function saveUserMtprotoState(telegramId: number, auth_stage: string, session_ciphertext: string | null) {
+  await db("telegram_mtproto_user_sessions?on_conflict=telegram_id", "POST", {
+    telegram_id: telegramId, auth_stage, session_ciphertext, updated_at: new Date().toISOString(),
+  });
+}
 async function getMtprotoState(): Promise<any | null> {
   const rows = await db("telegram_mtproto_state?select=auth_stage,session_ciphertext,updated_at&id=eq.true&limit=1");
   return Array.isArray(rows) && rows.length ? rows[0] : null;
@@ -289,6 +299,18 @@ async function loadMtprotoClient(ciphertext: string) {
   await tg.importSession(payload.session);
   return { tg, payload };
 }
+async function finishUserMtprotoAuthorization(tg: any, chatId: number, telegramId: number) {
+  const me = await tg.getMe();
+  if (me.isBot || Number(me.id) !== telegramId) {
+    await saveUserMtprotoState(telegramId, "disconnected", null);
+    await show(chatId, "⛔ Telegram вернул другой аккаунт. Подключение отменено — повтори /mtlogin и отсканируй QR именно своим аккаунтом.", mainKeyboardFor(telegramId));
+    return;
+  }
+  const session = await tg.exportSession();
+  const ciphertext = await encryptMtprotoPayload({ session });
+  await saveUserMtprotoState(telegramId, "authorized", ciphertext);
+  await show(chatId, "✅ Твой Telegram-аккаунт подключён. Он будет использоваться только для твоих поисков. Сессия хранится в Supabase в зашифрованном виде.", mainKeyboardFor(telegramId));
+}
 async function finishMtprotoAuthorization(tg: any, chatId: number) {
   const me = await tg.getMe();
   if (me.isBot || Number(me.id) !== BOT_OWNER_ID) {
@@ -300,6 +322,17 @@ async function finishMtprotoAuthorization(tg: any, chatId: number) {
   const ciphertext = await encryptMtprotoPayload({ session });
   await saveMtprotoState("authorized", ciphertext);
   await show(chatId, "✅ Telegram-аккаунт подключён. Теперь поиск будет проверять доступность через официальный метод Telegram. Сессию сохранил в Supabase в зашифрованном виде.", mainKeyboardFor(BOT_OWNER_ID));
+}
+async function handleUserMtprotoAuthMessage(chatId: number, text: string, state: any, telegramId: number) {
+  if (state.auth_stage !== "await_qr_password") return;
+  if (!text || text.length > 256) {
+    await show(chatId, "Введи пароль 2FA (до 256 символов) или нажми «Отмена».", { inline_keyboard: [[{ text: "Отмена", callback_data: "mtproto:cancel" }]] });
+    return;
+  }
+  const payload = state.session_ciphertext ? await decryptMtprotoPayload(state.session_ciphertext) : {};
+  payload.qrPassword = text;
+  await saveUserMtprotoState(telegramId, "await_qr_password", await encryptMtprotoPayload(payload));
+  await show(chatId, "🔐 Пароль 2FA передан на проверку Telegram. Сообщение удалено из чата; значение хранится временно в зашифрованном виде.", { inline_keyboard: [[{ text: "Отмена", callback_data: "mtproto:cancel" }]] });
 }
 async function handleMtprotoAuthMessage(chatId: number, text: string, state: any) {
   if (state.auth_stage === "await_qr_password") {
@@ -791,18 +824,24 @@ async function setMtprotoFloodCooldown(seconds: number) {
   const until = new Date(Date.now() + seconds * 1000).toISOString();
   await db("mtproto_flood_cooldown?on_conflict=id", "POST", { id: true, blocked_until: until, updated_at: new Date().toISOString() });
 }
-async function findFreeUsername(candidates: string[]): Promise<string | null> {
-  const state = await getMtprotoState();
+async function findFreeUsername(candidates: string[], telegramId: number): Promise<string | null> {
+  // A connected personal account is used only for searches initiated by that same Telegram user.
+  // If the user has not connected one, preserve the existing owner service session.
+  const personalState = await getUserMtprotoState(telegramId);
+  const usingPersonal = personalState?.auth_stage === "authorized" && !!personalState.session_ciphertext;
+  const state = usingPersonal ? personalState : await getMtprotoState();
+  const expectedAccountId = usingPersonal ? telegramId : BOT_OWNER_ID;
   if (!state || state.auth_stage !== "authorized" || !state.session_ciphertext) {
-    throw new Error("Владелец ещё не подключил Telegram-аккаунт. Сначала выполни /mtlogin в личном чате с ботом.");
+    throw new Error("Нет подключённого Telegram-аккаунта для проверки. Выполни /mtlogin в личном чате с ботом.");
   }
   const loaded = await loadMtprotoClient(state.session_ciphertext);
   const tg = loaded.tg;
   try {
     const me = await tg.getMe();
-    if (me.isBot || Number(me.id) !== BOT_OWNER_ID) {
-      await saveMtprotoState("disconnected", null);
-      throw new Error("Подключённый Telegram-аккаунт не совпадает с аккаунтом владельца. Повтори /mtlogin.");
+    if (me.isBot || Number(me.id) !== expectedAccountId) {
+      if (usingPersonal) await saveUserMtprotoState(telegramId, "disconnected", null);
+      else await saveMtprotoState("disconnected", null);
+      throw new Error("Подключённый Telegram-аккаунт не совпадает с ожидаемым. Повтори /mtlogin.");
     }
     // Reuse recent negative checks so repeated searches do not hit Telegram again.
     const validCandidates = unique(candidates.filter((username) => /^[a-z][a-z0-9_]{4,31}$/.test(username)));
@@ -979,7 +1018,7 @@ async function executeQueuedSearch(userId: number, chatId: number, mode: string,
   }
   const checked: string[] = [];
   try {
-    const found = await findFreeUsername(batch);
+    const found = await findFreeUsername(batch, userId);
     if (found) checked.push(found);
     else if (searchOffset + batch.length < candidates.length) {
       const nextOffset = searchOffset + batch.length;
@@ -1734,24 +1773,28 @@ async function handleMessage(message: any) {
     await show(chatId, "✅ Webhook обновлён. Бот принимает несколько обновлений одновременно для более быстрой реакции.", mainKeyboardFor(userId));
     return;
   }
-  if (text.startsWith("/mtlogin")) {
-    if (userId !== BOT_OWNER_ID || message.chat.type !== "private") {
-      await show(chatId, "⛔ Эта команда доступна только владельцу в личном чате с ботом.", mainKeyboardFor(userId));
+  if (text === "/mtlogin") {
+    if (message.chat.type !== "private") {
+      await show(chatId, "⛔ /mtlogin работает только в личном чате с ботом.", mainKeyboardFor(userId));
       return;
     }
-    try {
-      assertMtprotoConfig();
-      await saveMtprotoState("qr_pending", null);
-      await show(chatId, "🔐 Готовлю QR для подключения. Сейчас пришлю изображение — отсканируй его через Telegram на втором устройстве.", { inline_keyboard: [[{ text: "Отмена", callback_data: "mtproto:cancel" }], ...backMain] });
-      EdgeRuntime.waitUntil(runMtprotoQrLogin(chatId));
-    } catch (_error) {
-      await show(chatId, "⚠️ Не настроены секреты MTProto или ключ шифрования. Добавь TELEGRAM_SESSION_ENCRYPTION_KEY в Supabase Secrets (не менее 32 символов), затем повтори /mtlogin.", mainKeyboardFor(userId));
+    if (!MTLOGIN_PASSWORD) {
+      await show(chatId, "⚠️ Авторизация временно недоступна: пароль не настроен на сервере.", mainKeyboardFor(userId));
+      return;
     }
+    const current = await getUserMtprotoState(userId);
+    if (current?.auth_stage === "authorized") {
+      await show(chatId, "✅ Твой Telegram-аккаунт уже подключён. Чтобы подключить другой, сначала используй /mtcancel.", mainKeyboardFor(userId));
+      return;
+    }
+    await setSession(userId, "await_mtlogin_password");
+    await show(chatId, "🔐 Введи общий пароль доступа к подключению аккаунта. Сообщение с паролем будет удалено после получения.", { inline_keyboard: [[{ text: "Отмена", callback_data: "mtproto:cancel" }], ...backMain] });
     return;
   }
   if (text === "/mtstatus") {
-    if (userId !== BOT_OWNER_ID || message.chat.type !== "private") return;
-    const state = await getMtprotoState();
+    if (message.chat.type !== "private") return;
+    const personal = await getUserMtprotoState(userId);
+    const state = personal?.auth_stage === "authorized" || personal?.auth_stage === "qr_pending" || personal?.auth_stage === "await_qr_password" ? personal : (userId === BOT_OWNER_ID ? await getMtprotoState() : personal);
     const status = state?.auth_stage === "authorized" ? "✅ Аккаунт подключён"
       : state?.auth_stage === "qr_pending" ? "⏳ Подготавливается QR"
       : state?.auth_stage === "await_qr_password" ? "⏳ Ожидается пароль 2FA после QR"
@@ -1763,12 +1806,50 @@ async function handleMessage(message: any) {
     return;
   }
   if (text === "/mtcancel") {
-    if (userId !== BOT_OWNER_ID || message.chat.type !== "private") return;
-    await saveMtprotoState("disconnected", null);
-    await show(chatId, "Подключение отменено. Если аккаунт уже был подключён, его активная сессия Telegram остаётся в настройках аккаунта; здесь удалена только копия из Supabase.", mainKeyboardFor(userId));
+    if (message.chat.type !== "private") return;
+    await saveUserMtprotoState(userId, "disconnected", null);
+    await clearSession(userId);
+    await show(chatId, "Твоя копия сессии удалена из Supabase. Для полного выхода отзови устройство в Telegram: Настройки → Устройства.", mainKeyboardFor(userId));
     return;
   }
   if (text.startsWith("/start")) return await handleStart(message);
+  if (message.chat.type === "private") {
+    const botSession = await getSession(userId);
+    if (botSession?.state === "await_mtlogin_password") {
+      if (message.message_id) await telegram("deleteMessage", { chat_id: chatId, message_id: message.message_id }).catch(() => null);
+      const configured = MTLOGIN_PASSWORD;
+      const a = new TextEncoder().encode(text);
+      const b = new TextEncoder().encode(configured);
+      let diff = a.length ^ b.length;
+      for (let i = 0; i < Math.max(a.length, b.length); i++) diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
+      const current = await getUserMtprotoState(userId);
+      const blockedUntil = current?.password_blocked_until ? new Date(current.password_blocked_until).getTime() : 0;
+      if (blockedUntil > Date.now()) {
+        await clearSession(userId);
+        await show(chatId, "⛔ Слишком много неверных попыток. Попробуй позже.", mainKeyboardFor(userId));
+        return;
+      }
+      if (!text || diff !== 0) {
+        const attempts = Number(current?.failed_password_attempts ?? 0) + 1;
+        const blocked = attempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000).toISOString() : null;
+        await saveUserMtprotoState(userId, current?.auth_stage ?? "disconnected", current?.session_ciphertext ?? null);
+        await db("telegram_mtproto_user_sessions?telegram_id=eq." + userId, "PATCH", { failed_password_attempts: attempts, password_blocked_until: blocked });
+        await clearSession(userId);
+        await show(chatId, blocked ? "⛔ Слишком много неверных попыток. Доступ заблокирован на 15 минут." : "❌ Неверный пароль. Запусти /mtlogin и попробуй ещё раз.", mainKeyboardFor(userId));
+        return;
+      }
+      await db("telegram_mtproto_user_sessions?telegram_id=eq." + userId, "PATCH", { failed_password_attempts: 0, password_blocked_until: null }).catch(() => null);
+      await setSession(userId, "await_mtlogin_connect");
+      await show(chatId, "✅ Пароль принят. Теперь можно подключить личный Telegram-аккаунт.", { inline_keyboard: [[{ text: "🔗 Подключить аккаунт", callback_data: "mtproto:connect" }], [{ text: "Отмена", callback_data: "mtproto:cancel" }], ...backMain] });
+      return;
+    }
+    const mtState = await getUserMtprotoState(userId);
+    if (mtState?.auth_stage === "await_qr_password") {
+      if (message.message_id) await telegram("deleteMessage", { chat_id: chatId, message_id: message.message_id }).catch(() => null);
+      await handleUserMtprotoAuthMessage(chatId, text, mtState, userId);
+      return;
+    }
+  }
   if (userId === BOT_OWNER_ID && message.chat.type === "private") {
     const mtState = await getMtprotoState();
     if (mtState && ["await_phone", "await_code", "await_password", "await_qr_password"].includes(mtState.auth_stage)) {
@@ -2202,10 +2283,26 @@ async function handleCallback(callback: any) {
     console.warn("Pending award notification failed:", String((error as Error)?.message ?? error).slice(0, 180));
   }));
 
+  if (data === "mtproto:connect") {
+    if (callback.message?.chat?.type !== "private") return;
+    const session = await getSession(userId);
+    if (session?.state !== "await_mtlogin_connect") return;
+    try {
+      assertMtprotoConfig();
+      await saveUserMtprotoState(userId, "qr_pending", null);
+      await clearSession(userId);
+      await editScreen(chatId, messageId, "🔐 Готовлю QR для подключения. Отсканируй его в Telegram → Настройки → Устройства → Подключить устройство.", { inline_keyboard: [[{ text: "Отмена", callback_data: "mtproto:cancel" }]] });
+      EdgeRuntime.waitUntil(runMtprotoQrLogin(chatId, userId));
+    } catch (_error) {
+      await editScreen(chatId, messageId, "⚠️ Не настроены секреты MTProto или ключ шифрования. Проверь TELEGRAM_API_ID, TELEGRAM_API_HASH и TELEGRAM_SESSION_ENCRYPTION_KEY в Supabase Secrets.", mainKeyboardFor(userId));
+    }
+    return;
+  }
   if (data === "mtproto:cancel") {
-    if (userId !== BOT_OWNER_ID) return;
-    await saveMtprotoState("disconnected", null);
-    await editScreen(chatId, messageId, "Подключение отменено. Активную сессию Telegram можно отозвать в Настройки → Устройства.", { inline_keyboard: [[{ text: "В меню", callback_data: "menu:home" }], ...backMain] });
+    if (callback.message?.chat?.type !== "private") return;
+    await saveUserMtprotoState(userId, "disconnected", null);
+    await clearSession(userId);
+    await editScreen(chatId, messageId, "Подключение отменено. Если аккаунт уже авторизован в Telegram, отзови его в Настройки → Устройства.", { inline_keyboard: [[{ text: "В меню", callback_data: "menu:home" }], ...backMain] });
     return;
   }
   if (data === "promo:menu") { await showPromoMenu(userId, chatId, messageId); return; }

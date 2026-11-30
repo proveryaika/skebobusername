@@ -52,9 +52,21 @@ const searchKeyboard = { inline_keyboard: [
 ]};
 
 async function telegram(method: string, body: Record<string, unknown>) {
-  const response = await fetch("https://api.telegram.org/bot" + BOT_TOKEN + "/" + method, {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
-  });
+  let response: Response | null = null;
+  let lastTransportError: unknown = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      response = await fetch("https://api.telegram.org/bot" + BOT_TOKEN + "/" + method, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+      });
+      if (response.status < 500 && response.status !== 429) break;
+      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+    } catch (error) {
+      lastTransportError = error;
+      if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+    }
+  }
+  if (!response) throw new Error("Telegram transport error in " + method + ": temporary connection failure");
   const data = await response.json();
   if (!response.ok || !data.ok) {
     const description = String(data?.description ?? "");
@@ -1064,7 +1076,7 @@ async function executeQueuedSearch(userId: number, chatId: number, mode: string,
       // so retrying after Telegram's cooldown will not charge the user twice.
       throw new Error("QUEUE_FLOOD_WAIT_" + waitSeconds);
     }
-    if (/TIMEOUT|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EPIPE|NETWORK|CONNECTION.*(?:CLOSED|RESET|LOST)|temporarily unavailable|fetch failed|502|503|504/i.test(rawError)) {
+    if (/TIMEOUT|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EPIPE|NETWORK|CONNECT(?:ION)?[^\\n]{0,80}(?:CLOSED|RESET|LOST)|temporarily unavailable|fetch failed|502|503|504/i.test(rawError)) {
       throw new Error("QUEUE_TRANSIENT_RETRY:" + rawError.slice(0, 350));
     }
     await show(chatId,

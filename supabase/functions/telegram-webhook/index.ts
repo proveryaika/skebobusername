@@ -986,6 +986,12 @@ async function executeQueuedSearch(userId: number, chatId: number, mode: string,
       await db("username_search_jobs?id=eq." + encodeURIComponent(String(jobId)), "PATCH", {
         options: { ...options, search_candidates: candidates, search_offset: nextOffset },
       });
+      if (nextOffset % 20 === 0 || nextOffset === candidates.length) {
+        await show(chatId,
+          "🔎 Поиск продолжается автоматически. Проверено кандидатов: " + nextOffset + " из " + candidates.length + ". Следующая партия будет обработана очередью.",
+          { inline_keyboard: [...backMain] }
+        ).catch(() => null);
+      }
       throw new Error("QUEUE_SEARCH_CONTINUE:" + nextOffset);
     }
   } catch (error) {

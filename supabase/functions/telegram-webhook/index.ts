@@ -2767,7 +2767,7 @@ async function refreshQueuePositions(): Promise<void> {
   for (const row of Array.isArray(rows) ? rows : []) {
     const messageId = Number(row.progress_message_id ?? 0);
     if (!messageId) continue;
-    const position = Number(row.position ?? 0);
+    const position = Number(row.position_no ?? 0);
     const total = Number(row.total ?? 0);
     const text = position === 1
       ? "🔎 ТВОЯ ОЧЕРЕДЬ СЛЕДУЮЩАЯ\n━━━━━━━━━━━━━━\n\n⏳ Запрос ожидает запуска проверки Telegram.\n\n📊 Всего активных запросов: " + total + "\n🔄 Обновление автоматически примерно раз в 30 секунд."

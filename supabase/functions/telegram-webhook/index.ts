@@ -1317,8 +1317,16 @@ async function editScreen(chatId: number, messageId: number, text: string, reply
   try {
     await telegram("editMessageText", { chat_id: chatId, message_id: messageId, text, reply_markup });
   } catch (error) {
+    const message = String(error);
     // Telegram returns 400 when the requested screen is already identical.
-    if (String(error).includes("message is not modified")) return;
+    if (message.includes("message is not modified")) return;
+    // Some callback buttons are attached to photo/media messages, which have a caption,
+    // not text. In that case editMessageText always fails; send a normal text screen instead.
+    if (message.includes("there is no text in the message to edit")) {
+      await telegram("sendMessage", { chat_id: chatId, text, reply_markup });
+      await telegram("deleteMessage", { chat_id: chatId, message_id: messageId }).catch(() => null);
+      return;
+    }
     throw error;
   }
 }

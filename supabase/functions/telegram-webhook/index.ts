@@ -51,7 +51,8 @@ const searchKeyboard = { inline_keyboard: [
   ...backMain,
 ]};
 
-const HOLIDAY_HEADER = "🎄❄️ НОВОГОДНИЙ USERNAMEHUNT ❄️🎄\\n\\n";
+const HOLIDAY_HEADER = "🎄❄️ НОВОГОДНИЙ USERNAMEHUNT ❄️🎄\n\n";
+const HOLIDAY_BUTTON_DECORATIONS = ["❄️", "🎁", "🔔", "✨", "🦌", "⭐", "⛄", "🎅", "🍬", "🕯️", "🌟", "🧦"];
 function withHolidayTheme(method: string, original: Record<string, unknown>) {
   if (!["sendMessage", "editMessageText", "sendPhoto", "editMessageCaption"].includes(method)) return original;
   const body = { ...original };
@@ -59,7 +60,8 @@ function withHolidayTheme(method: string, original: Record<string, unknown>) {
     const value = body[field];
     if (typeof value !== "string" || value.startsWith(HOLIDAY_HEADER.trim())) continue;
     const decorated = HOLIDAY_HEADER + value;
-    if (decorated.length <= 4096) {
+    const limit = field === "caption" ? 1024 : 4096;
+    if (decorated.length <= limit) {
       body[field] = decorated;
       const entities = body[entitiesField];
       if (Array.isArray(entities)) {
@@ -72,11 +74,14 @@ function withHolidayTheme(method: string, original: Record<string, unknown>) {
   }
   const markup = body.reply_markup as any;
   if (markup && Array.isArray(markup.inline_keyboard)) {
+    let buttonIndex = 0;
     body.reply_markup = {
       ...markup,
       inline_keyboard: markup.inline_keyboard.map((row: any[]) => row.map((button: any) => {
-        if (!button || typeof button.text !== "string" || button.text.startsWith("🎄 ")) return button;
-        const label = "🎄 " + button.text;
+        if (!button || typeof button.text !== "string") return button;
+        const decoration = HOLIDAY_BUTTON_DECORATIONS[buttonIndex++ % HOLIDAY_BUTTON_DECORATIONS.length];
+        if (HOLIDAY_BUTTON_DECORATIONS.some((emoji) => button.text.endsWith(" " + emoji))) return button;
+        const label = button.text + " " + decoration;
         return label.length <= 64 ? { ...button, text: label } : button;
       })),
     };

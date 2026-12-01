@@ -2847,7 +2847,7 @@ async function processNextQueuedUsernameSearch(): Promise<boolean> {
         // Keep the original generated search intact for official Telegram verification.
         lastError = "PUBLIC_FALLBACK_DONE: unreliable_provider_disabled";
         await show(Number(job.chat_id),
-          "⏳ Telegram временно ограничил проверки. Поиск сохранён и продолжится автоматически после снятия ограничения.",
+          "❄️ Telegram попросил немного подождать с проверками.\n\n💾 Твой поиск сохранён — ничего заново запускать не нужно.\n🔄 Как только ограничение снимется, я автоматически продолжу проверку с того же места.\n\nСпасибо за терпение! 🎁",
           { inline_keyboard: [...backMain] }
         ).catch(() => null);
       }
